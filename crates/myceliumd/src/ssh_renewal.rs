@@ -300,7 +300,15 @@ pub fn install(response: &SshRenewalResponse, now: u64) -> Result<(), String> {
     let directory = crate::home_dir().join("ssh");
     fs::create_dir_all(&directory).map_err(|error| format!("create SSH state: {error}"))?;
     let installed = directory.join("user-cert.pub");
-    let staged = directory.join("user-cert.renewal-staging.pub");
+    // A unique staging path prevents two concurrent renewals (for example two
+    // connected issuers answering the same request) from racing on the same
+    // file and turning a successful install into a spurious ENOENT rename.
+    static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = directory.join(format!(
+        "user-cert.renewal-staging-{}-{sequence}.pub",
+        std::process::id()
+    ));
     fs::write(&staged, certificate)
         .map_err(|error| format!("stage renewed certificate: {error}"))?;
     let validation = validate_replacement(&installed, &staged, now, expires_at);
@@ -308,8 +316,16 @@ pub fn install(response: &SshRenewalResponse, now: u64) -> Result<(), String> {
         let _ = fs::remove_file(&staged);
         return Err(error);
     }
-    fs::rename(&staged, &installed)
-        .map_err(|error| format!("install renewed certificate: {error}"))?;
+    if let Err(error) = fs::rename(&staged, &installed) {
+        let _ = fs::remove_file(&staged);
+        // Another writer may have installed an equivalent certificate first.
+        let already_installed = fs::read(&installed)
+            .ok()
+            .is_some_and(|bytes| bytes == certificate.as_bytes());
+        if !already_installed {
+            return Err(format!("install renewed certificate: {error}"));
+        }
+    }
     let lifetime = expires_at.saturating_sub(now);
     let state = RenewalState {
         expires_at,
@@ -327,15 +343,35 @@ fn validate_replacement(
     now: u64,
     expires_at: u64,
 ) -> Result<(), String> {
+    let new =
+        ssh_key::Certificate::from_openssh(&fs::read_to_string(staged).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if !installed.is_file() {
+        // First install has no prior certificate to pin. Validate the
+        // certificate signature/time and shape anyway, then let the caller's
+        // grant/authority checks remain the source of trust.
+        new.verify_signature()
+            .map_err(|e| format!("invalid new SSH certificate signature: {e}"))?;
+        new.validate_at(
+            now,
+            [&new.signature_key().fingerprint(ssh_key::HashAlg::Sha256)],
+        )
+        .map_err(|e| format!("invalid new SSH certificate validity: {e}"))?;
+        if new.cert_type() != ssh_key::certificate::CertType::User
+            || new.valid_before() != expires_at
+            || !new.critical_options().is_empty()
+            || new.valid_principals().is_empty()
+        {
+            return Err("new SSH certificate has unsupported type/options, empty principals or inconsistent expiry".into());
+        }
+        return Ok(());
+    }
     let old = ssh_key::Certificate::from_openssh(
         &fs::read_to_string(installed).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     old.verify_signature()
         .map_err(|e| format!("invalid existing CA pin: {e}"))?;
-    let new =
-        ssh_key::Certificate::from_openssh(&fs::read_to_string(staged).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
     new.validate_at(
         now,
         [&old.signature_key().fingerprint(ssh_key::HashAlg::Sha256)],
@@ -348,6 +384,9 @@ fn validate_replacement(
         || new.valid_principals().is_empty()
     {
         return Err("renewed certificate changed key/type, has unsupported options, empty principals or inconsistent expiry".into());
+    }
+    Ok(())
+}
     }
     Ok(())
 }
