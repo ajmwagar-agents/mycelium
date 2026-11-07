@@ -935,6 +935,7 @@ impl Mesh {
             .unwrap_or_default();
         let mut deliveries = Vec::new();
         let access = self.access_view(at).await;
+        let authorized_cas = self.ssh_user_cas(at).await;
         for request in requests
             .into_iter()
             .take(mycelium_peer_protocol::MAX_SSH_RENEWAL_DELIVERIES)
@@ -949,10 +950,12 @@ impl Mesh {
                 continue;
             }
             let state = access.clone();
+            let cas = authorized_cas.clone();
             let node_id = request.node_id.clone();
-            if let Some(response) =
-                tokio::task::spawn_blocking(move || crate::ssh_renewal::issue(&request, at, &state))
-                    .await?
+            if let Some(response) = tokio::task::spawn_blocking(move || {
+                crate::ssh_renewal::issue(&request, at, &state, &cas)
+            })
+            .await?
             {
                 deliveries.push(mycelium_peer_protocol::SshRenewalDelivery { node_id, response });
             }
@@ -1141,6 +1144,20 @@ impl Mesh {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Active, unrevoked delegated SSH user CAs at `at`, derived from the
+    /// same verified authority records and trust roots as every other decision.
+    pub async fn ssh_user_cas(&self, at: u64) -> Vec<crate::authority::AuthorizedSshCa> {
+        let records = self.authority_records().await;
+        crate::authority::AuthorityResolver::new(
+            &self.authority_roots,
+            &self.trusted_access_keys,
+            &self.trusted_release_keys,
+            records.iter(),
+            at,
+        )
+        .ssh_user_cas()
     }
 
     pub async fn publish_authority(
@@ -1693,7 +1710,14 @@ impl Mesh {
                             if binding_required && !transport_authenticated {
                                 continue;
                             }
-                            if let Some(response) = crate::ssh_renewal::issue(&request, now(), &self.access_view(now()).await) {
+                            let access = self.access_view(now()).await;
+                            let authorized_cas = self.ssh_user_cas(now()).await;
+                            if let Some(response) = crate::ssh_renewal::issue(
+                                &request,
+                                now(),
+                                &access,
+                                &authorized_cas,
+                            ) {
                                 outbox.push(&PeerMessage::SshRenewalResponse(response))?;
                             }
                         }

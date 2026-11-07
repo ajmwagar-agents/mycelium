@@ -48,6 +48,7 @@ ed25519-dalek.workspace = true
 rand_core.workspace = true
 ssh-key = { version = "=0.7.0-rc.11", features = ["crypto"] }
 plist = "1"
+base64 = "0.22"
 
 [dev-dependencies]
 rcgen = "0.13"
