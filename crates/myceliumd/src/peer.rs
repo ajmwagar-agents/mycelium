@@ -675,11 +675,17 @@ impl Mesh {
         &self,
         topology: &mycelium_core::Topology,
     ) -> Result<(), AnyError> {
-        self.publish(PeerEvent::Topology(TopologySnapshot {
-            schema_version: 1,
-            topology: serde_json::to_value(topology)?,
-        }))
-        .await
+        // A snapshot is O(fleet) and already exceeds one gossip message at a few
+        // hundred nodes. Send it as partial topologies; the receiver unions them
+        // with merge_snapshot, so the split is invisible above this layer.
+        for part in topology.chunked(MAX_OBSERVATION_MESSAGE_BYTES * 3 / 4) {
+            self.publish(PeerEvent::Topology(TopologySnapshot {
+                schema_version: 1,
+                topology: serde_json::to_value(&part)?,
+            }))
+            .await?;
+        }
+        Ok(())
     }
 
     /// First byte of the node key, used to derive a stable startup offset for

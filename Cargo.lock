@@ -2834,6 +2834,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mycelium-gateway"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mycelium-ilo4-abi"
 version = "0.1.0"
 dependencies = [
