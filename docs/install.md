@@ -8,6 +8,10 @@ optional components to install:
 curl -fsSL https://raw.githubusercontent.com/mycelium-linux/mycelium/master/install.sh | bash
 ```
 
+A Muse agent VM is not a workstation: no terminal, no systemd user bus,
+no direct network. For that target use `install-muse.sh` instead — see
+[muse-install.md](muse-install.md).
+
 A piped installer has no source tree to build from, so it downloads the newest
 published release; a checkout keeps the source build, and `--release`, `--source`
 and `--bin-dir` always pick explicitly. Only the source and `--bin-dir` paths
