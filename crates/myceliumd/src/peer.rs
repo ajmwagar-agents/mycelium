@@ -492,6 +492,7 @@ impl Mesh {
                 PeerEvent::SshHealth(ssh) => view.ssh = Some(ssh.clone()),
                 PeerEvent::Topology(_) => {}
                 PeerEvent::Release(_) => {}
+                PeerEvent::UpdateAnnouncement(_) => {}
                 PeerEvent::Package(_) => {}
                 PeerEvent::Authority(_) => {}
                 PeerEvent::Endpoint(endpoint) => endpoints.push(endpoint.clone()),
@@ -530,6 +531,12 @@ impl Mesh {
             .filter_map(|envelope| match &envelope.event {
                 PeerEvent::Release(release) if resolver.release(&release.signer).authorized => {
                     Some(release.clone())
+                }
+                PeerEvent::UpdateAnnouncement(announcement)
+                    if announcement.verify().is_ok()
+                        && resolver.release(&announcement.signer).authorized =>
+                {
+                    Some(announcement.release.clone())
                 }
                 _ => None,
             })
@@ -1092,6 +1099,21 @@ impl Mesh {
             .verify()
             .map_err(|error| format!("release signature: {error}"))?;
         self.publish(PeerEvent::Release(release)).await
+    }
+
+    pub async fn publish_update_announcement(
+        &self,
+        announcement: mycelium_peer_protocol::UpdateAnnouncement,
+    ) -> Result<(), AnyError> {
+        let decision = self.authorize_release(&announcement.signer).await;
+        if !decision.authorized {
+            return Err(format!("release signer is unauthorized: {}", decision.reason).into());
+        }
+        announcement
+            .verify()
+            .map_err(|error| format!("update announcement signature: {error}"))?;
+        self.publish(PeerEvent::UpdateAnnouncement(announcement))
+            .await
     }
 
     pub async fn publish_package_artifact(
@@ -2080,7 +2102,14 @@ fn validated_observations(
             now(),
         );
         if event_is_authorized(&envelope, authority_roots, &resolver) {
-            accepted.insert(event_key(&envelope), envelope);
+            let key = event_key(&envelope);
+            let replace = accepted
+                .get(&key)
+                .map(|current| envelope.sequence > current.sequence)
+                .unwrap_or(true);
+            if replace {
+                accepted.insert(key, envelope);
+            }
         }
     }
     accepted
@@ -2125,6 +2154,9 @@ fn event_is_authorized(
         }
         PeerEvent::Release(release) => {
             release.verify().is_ok() && resolver.release(&release.signer).authorized
+        }
+        PeerEvent::UpdateAnnouncement(announcement) => {
+            announcement.verify().is_ok() && resolver.release(&announcement.signer).authorized
         }
         PeerEvent::Package(package) => {
             package.verify().is_ok() && resolver.package(package).authorized
@@ -2187,6 +2219,13 @@ fn event_key(envelope: &SignedEnvelope) -> String {
             "{}:release:{}:{}",
             envelope.origin, release.channel, release.target
         ),
+        PeerEvent::UpdateAnnouncement(announcement) => format!(
+            "{}:update-announcement:{}:{}:{}",
+            envelope.origin,
+            announcement.fleet_id,
+            announcement.release.channel,
+            announcement.release.target
+        ),
         PeerEvent::Package(package) => format!(
             "{}:package:{}:{}:{}",
             envelope.origin, package.name, package.channel, package.target
@@ -2237,6 +2276,7 @@ fn event_origin_matches(envelope: &SignedEnvelope) -> bool {
         PeerEvent::Health(_)
         | PeerEvent::Topology(_)
         | PeerEvent::Release(_)
+        | PeerEvent::UpdateAnnouncement(_)
         | PeerEvent::Package(_)
         | PeerEvent::Authority(_)
         | PeerEvent::Access(_) => true,
@@ -3490,6 +3530,92 @@ mod tests {
             .unwrap();
             assert_eq!(event_is_authorized(&envelope, &empty, &resolver), allowed);
         }
+    }
+
+    #[test]
+    fn update_announcement_is_gossiped_duplicate_safe_and_fail_closed() {
+        let key = SigningKey::from_bytes(&[41; 32]);
+        let artifact = b"release-bytes";
+        let release = ReleaseManifest::sign(
+            &key,
+            "1.2.3".into(),
+            "canary".into(),
+            "x86_64-unknown-linux-musl".into(),
+            artifact,
+        )
+        .unwrap();
+        let announcement =
+            mycelium_peer_protocol::UpdateAnnouncement::sign(&key, "fpl".into(), release, artifact)
+                .unwrap();
+        let node = encode_hex(key.verifying_key().as_bytes());
+        let first = SignedEnvelope::sign(
+            &key,
+            1,
+            100,
+            PeerEvent::UpdateAnnouncement(announcement.clone()),
+        )
+        .unwrap();
+        let second =
+            SignedEnvelope::sign(&key, 2, 101, PeerEvent::UpdateAnnouncement(announcement))
+                .unwrap();
+        assert_eq!(event_key(&first), event_key(&second));
+        assert!(event_origin_matches(&first));
+        assert!(event_is_authorized(
+            &first,
+            &BTreeSet::new(),
+            &crate::authority::AuthorityResolver::new(
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::from([node.clone()]),
+                [],
+                100,
+            )
+        ));
+
+        let trusted = BTreeSet::from([node.clone()]);
+        let accepted = validated_observations(
+            vec![first.clone(), second.clone(), first.clone()],
+            &node,
+            None,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &trusted,
+        );
+        assert_eq!(accepted.len(), 1, "duplicate event replaces in place");
+        assert_eq!(accepted.values().next().unwrap().sequence, 2);
+
+        // Reordering must not let an older sequence overwrite the newer one.
+        let reordered = validated_observations(
+            vec![second.clone(), first.clone()],
+            &node,
+            None,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &trusted,
+        );
+        assert_eq!(reordered.values().next().unwrap().sequence, 2);
+
+        // A peer that was offline receives the retained event on catch-up.
+        let catch_up = validated_observations(
+            vec![second],
+            &node,
+            None,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &trusted,
+        );
+        assert_eq!(catch_up.len(), 1);
+
+        // Wrong signer: signature may be valid but the release key is not trusted.
+        let untrusted = validated_observations(
+            vec![first],
+            &node,
+            None,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert!(untrusted.is_empty());
     }
 
     #[test]
