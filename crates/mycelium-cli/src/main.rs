@@ -218,7 +218,7 @@ usage:
   mycelium releases manifest --binary PATH --version V --channel C --target T --signing-key PATH [--json]
   mycelium releases verify --manifest PATH [--trusted-key KEY]... [--json]
   mycelium releases keygen --path PATH --write [--json]
-  mycelium releases publish --binary PATH --signing-key PATH --version VERSION --channel CHANNEL [--target TRIPLE] --write [--dry-run] [--json]
+  mycelium releases publish --binary PATH --signing-key PATH --version VERSION --channel CHANNEL [--target TRIPLE] [--fleet-id ID --membership RECORD --sequence N] --write [--dry-run] [--json]
   mycelium releases publish-set --manifest PATH --signing-key PATH --write [--dry-run] [--json]
   mycelium releases seed --binary PATH --digest SHA256 --write [--dry-run] [--json]
   mycelium packages list [--json]
@@ -367,6 +367,9 @@ struct Flags {
     digest: Option<String>,
     statement: Option<String>,
     signing_key: Option<String>,
+    fleet_id: Option<String>,
+    membership: Option<String>,
+    sequence: Option<u64>,
     trusted_keys: Vec<String>,
     allow_root: bool,
     version: Option<String>,
@@ -412,6 +415,9 @@ fn parse_flags(args: &[String]) -> Flags {
         digest: None,
         statement: None,
         signing_key: None,
+        fleet_id: None,
+        membership: None,
+        sequence: None,
         trusted_keys: Vec::new(),
         allow_root: false,
         version: None,
@@ -567,6 +573,18 @@ fn parse_flags(args: &[String]) -> Flags {
             "--signing-key" => {
                 i += 1;
                 f.signing_key = args.get(i).cloned();
+            }
+            "--fleet-id" => {
+                i += 1;
+                f.fleet_id = args.get(i).cloned();
+            }
+            "--membership" => {
+                i += 1;
+                f.membership = args.get(i).cloned();
+            }
+            "--sequence" => {
+                i += 1;
+                f.sequence = args.get(i).and_then(|value| value.parse().ok());
             }
             "--version" => {
                 i += 1;
@@ -1547,6 +1565,9 @@ async fn releases(args: &[String]) -> Result<Vec<String>, ClientError> {
                 .channel
                 .ok_or(err_usage("releases publish needs --channel"))?,
             target: flags.targets.first().cloned(),
+            fleet_id: flags.fleet_id,
+            membership: flags.membership,
+            sequence: flags.sequence,
             write: flags.write,
             dry_run: flags.dry_run,
         },

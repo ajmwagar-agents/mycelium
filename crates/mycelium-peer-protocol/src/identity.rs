@@ -382,6 +382,79 @@ fn verify_fleet_proof(
     Ok(peer_id.clone())
 }
 
+/// Trust state for a gossip membership proof.
+///
+/// Gossip envelopes are signed by the peer key itself, so the membership
+/// record — not an Iroh endpoint record — binds that key to a fleet. This is
+/// the same signed authority graph used by `verify_iroh_peer`; no separate
+/// fleet allowlist or release-key trust root is introduced.
+pub struct GossipFleetTrust<'a> {
+    pub fleet_id: &'a str,
+    pub membership_issuers: &'a BTreeSet<String>,
+    pub revocations: &'a [IdentityRecord],
+    pub minimum_membership_generation: u64,
+    pub now: u64,
+}
+
+/// Verify that `record` is a live membership for the gossip signing key
+/// `peer_id` in the trusted fleet. Endpoint binding is intentionally not used
+/// here: the caller already authenticated the envelope key.
+pub fn verify_gossip_membership(
+    record: &IdentityRecord,
+    peer_id: &str,
+    trust: &GossipFleetTrust<'_>,
+) -> Result<String, String> {
+    record.verify_signature()?;
+    if record.fleet_id != trust.fleet_id || !trust.membership_issuers.contains(&record.signer) {
+        return Err("untrusted fleet membership issuer or fleet".into());
+    }
+    let IdentityStatement::Membership {
+        credential_id,
+        peer_id: member_peer,
+        generation,
+        not_before,
+        not_after,
+    } = &record.statement
+    else {
+        return Err("expected fleet membership".into());
+    };
+    if member_peer != peer_id {
+        return Err("membership does not name the gossip signing key".into());
+    }
+    if *generation < trust.minimum_membership_generation {
+        return Err("retired identity generation".into());
+    }
+    if trust.now < *not_before || trust.now >= *not_after {
+        return Err("membership is not currently valid".into());
+    }
+    for revocation in trust.revocations {
+        revocation.verify_signature()?;
+        if revocation.fleet_id != trust.fleet_id {
+            return Err("revocation belongs to another fleet".into());
+        }
+        let IdentityStatement::Revoke {
+            peer_id: revoked_peer,
+            credential_id: revoked_credential,
+            revoked_at,
+        } = &revocation.statement
+        else {
+            return Err("expected revocation tombstone".into());
+        };
+        let authority = trust.membership_issuers.contains(&revocation.signer);
+        let peer = revocation.signer == *revoked_peer;
+        if !authority && !peer {
+            return Err("untrusted revocation signer".into());
+        }
+        if *revoked_at <= trust.now
+            && revoked_peer == member_peer
+            && revoked_credential == credential_id
+        {
+            return Err("membership credential revoked".into());
+        }
+    }
+    Ok(member_peer.clone())
+}
+
 /// Authenticate the key obtained from the actual Iroh handshake, not from
 /// discovery or an unverified payload. ACL evaluation follows this function.
 pub fn verify_iroh_peer(

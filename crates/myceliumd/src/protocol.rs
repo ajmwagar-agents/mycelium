@@ -286,6 +286,12 @@ pub enum Request {
         #[serde(default)]
         target: Option<String>,
         #[serde(default)]
+        fleet_id: Option<String>,
+        #[serde(default)]
+        membership: Option<String>,
+        #[serde(default)]
+        sequence: Option<u64>,
+        #[serde(default)]
         write: bool,
         #[serde(default)]
         dry_run: bool,
