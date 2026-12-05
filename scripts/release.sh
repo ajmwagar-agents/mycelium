@@ -36,6 +36,14 @@ REMOTE_MAC_HOST=${MYCELIUM_RELEASE_REMOTE_MAC_HOST:-}
 REMOTE_CLEAN=0
 REMOTE_SESSION_PREFIX=${MYCELIUM_RELEASE_SESSION_PREFIX:-mycelium-release}
 FPL_BOB=${MYCELIUM_RELEASE_FPL_BOB:-fpl-bob}
+# Full-slice QEMU acceptance is required before a release or mesh promotion.
+# The image is a verified self-booting fungOS qcow2; acceptance never publishes.
+QEMU_IMAGE=${MYCELIUM_QEMU_IMAGE:-}
+QEMU_IMAGE_SHA=${MYCELIUM_QEMU_IMAGE_SHA256:-}
+QEMU_PREVIOUS=${MYCELIUM_QEMU_PREVIOUS:-}
+QEMU_PREVIOUS_SHA=${MYCELIUM_QEMU_PREVIOUS_SHA256:-}
+QEMU_ACCEPTANCE_OUT=${MYCELIUM_QEMU_ACCEPTANCE_OUT:-}
+QEMU_REQUIRE_VFS=${MYCELIUM_QEMU_REQUIRE_VFS:-1}
 # One target dir per machine, not per checkout. A release build of this
 # workspace is several gigabytes, and one per worktree fills a disk long before
 # it runs out of source - the same rule soil's README states for its hosts.
@@ -145,6 +153,18 @@ Signing and mesh:
                          can verify it with stock ssh-keygen before executing
                          anything (default: $MYCELIUM_RELEASE_SSH_KEY)
 
+QEMU release acceptance (required for --publish and --mesh):
+  --qemu-image PATH          verified self-booting fungOS qcow2
+  --qemu-image-sha256 SHA    pinned image digest
+  --previous-release PATH    previous signed x86_64 Linux release archive
+  --previous-release-sha256 SHA
+                             pinned previous archive digest
+  Env equivalents: MYCELIUM_QEMU_IMAGE, MYCELIUM_QEMU_IMAGE_SHA256,
+  MYCELIUM_QEMU_PREVIOUS, MYCELIUM_QEMU_PREVIOUS_SHA256.
+  The gate boots a clean OVMF guest, installs the candidate, checks services and
+  reboot, then repeats previous->candidate upgrade. macOS/Windows acceptance is
+  a separate native lane. Missing image/previous/evidence fails closed.
+
 Automation:
   --watch                poll v* tags and release new ones; implies --publish
   --once                 with --watch, check once and exit
@@ -173,6 +193,10 @@ while [ $# -gt 0 ]; do
         --repo) [ $# -ge 2 ] || die "--repo needs OWNER/REPO"; GH_REPO=$2; shift 2 ;;
         --apple-identity) [ $# -ge 2 ] || die "--apple-identity needs a name"; APPLE_IDENTITY=$2; shift 2 ;;
         --mesh) MESH=1; shift ;;
+        --qemu-image) QEMU_IMAGE=$2; shift 2 ;;
+        --qemu-image-sha256) QEMU_IMAGE_SHA=$2; shift 2 ;;
+        --previous-release) QEMU_PREVIOUS=$2; shift 2 ;;
+        --previous-release-sha256) QEMU_PREVIOUS_SHA=$2; shift 2 ;;
         --signing-key) [ $# -ge 2 ] || die "--signing-key needs a path"; SIGNING_KEY=$2; shift 2 ;;
         --manifest-signing-key) [ $# -ge 2 ] || die "--manifest-signing-key needs a path"; MANIFEST_SIGNING_KEY=$2; shift 2 ;;
         --remote-host) [ $# -ge 2 ] || die "--remote-host needs a host"; REMOTE_HOST=$2; shift 2 ;;
@@ -595,6 +619,37 @@ write_release_manifests() {
     note "signed $manifests (ssh-keygen -Y, namespace mycelium-release)"
 }
 
+qemu_acceptance() {
+    [ "$PUBLISH" = 1 ] || [ "$MESH" = 1 ] || return 0
+    local stage="$OUT/v$VERSION/qemu-acceptance"
+    if [ "$DRY_RUN" = 1 ]; then
+        note "would run full-slice QEMU acceptance before publishing (candidate + previous->candidate upgrade)"
+        return 0
+    fi
+    [ -n "$QEMU_IMAGE" ] || die "MYCELIUM_QEMU_IMAGE is required before --publish/--mesh (fail closed)"
+    [ -f "$QEMU_IMAGE" ] || die "QEMU image not found: $QEMU_IMAGE"
+    [ -n "$QEMU_IMAGE_SHA" ] || QEMU_IMAGE_SHA=$(sha256_file "$QEMU_IMAGE")
+    [ -n "$QEMU_PREVIOUS" ] || die "MYCELIUM_QEMU_PREVIOUS (previous release archive) is required for the upgrade matrix"
+    [ -f "$QEMU_PREVIOUS" ] || die "previous release archive not found: $QEMU_PREVIOUS"
+    [ -n "$QEMU_PREVIOUS_SHA" ] || QEMU_PREVIOUS_SHA=$(sha256_file "$QEMU_PREVIOUS")
+    local candidate
+    candidate=$(find "$OUT/v$VERSION" -maxdepth 1 -type f -name "mycelium-v$VERSION-x86_64-unknown-linux-*.tar.gz" | sort | head -1)
+    [ -n "$candidate" ] || die "no x86_64 Linux release archive staged for QEMU acceptance"
+    local candidate_sha; candidate_sha=$(sha256_file "$candidate")
+    local vfs_args=(--require-vfs)
+    [ "$QEMU_REQUIRE_VFS" = 0 ] && vfs_args=(--no-require-vfs)
+    local out="$stage"; [ -n "$QEMU_ACCEPTANCE_OUT" ] && out="$QEMU_ACCEPTANCE_OUT"
+    say "Running full-slice QEMU acceptance before promotion"
+    if ! "$ROOT/scripts/release-qemu-acceptance.sh"         --candidate "$candidate" --candidate-sha256 "$candidate_sha"         --previous "$QEMU_PREVIOUS" --previous-sha256 "$QEMU_PREVIOUS_SHA"         --image "$QEMU_IMAGE" --image-sha256 "$QEMU_IMAGE_SHA"         --promotion "${vfs_args[@]}" --out "$out" \
+        --receipt-prefix "mycelium/releases/v$VERSION/qemu-acceptance"; then
+        die "QEMU acceptance failed for $VERSION; refusing to publish or promote"
+    fi
+    [ -f "$out/summary.json" ] || die "QEMU acceptance produced no summary; refusing to publish"
+    cp "$out/summary.json" "$OUT/v$VERSION/mycelium-v$VERSION-qemu-acceptance.json"
+    ASSETS+=("$OUT/v$VERSION/mycelium-v$VERSION-qemu-acceptance.json")
+    note "acceptance evidence: $out/summary.json"
+}
+
 publish_release() {
     [ "$PUBLISH" = 1 ] || return 0
     local tag="v$VERSION"
@@ -661,6 +716,7 @@ run_once() {
     done
     write_release_manifests
     write_release_metadata
+    qemu_acceptance
     publish_release
     publish_mesh
     say "Release $VERSION staged in $OUT/v$VERSION"

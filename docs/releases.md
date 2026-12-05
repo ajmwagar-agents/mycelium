@@ -194,3 +194,49 @@ publishing its manifest. `mycelium doctor` surfaces this on macOS with
   (`soil:spore.install`) is still the gate before fetching or applying Spores
   from peers or a shared store. `mycelium update` never treats a Spore as a
   host binary.
+
+
+## Release QEMU acceptance (required before publish/promotion)
+
+Every `scripts/release.sh --publish` and `--mesh` run must pass a full-slice
+QEMU acceptance gate before any asset is uploaded or promoted. The gate boots
+the verified self-booting fungOS qcow2 under OVMF (no host kernel), receives the
+candidate release archive over a throwaway SSH key, installs all components,
+checks `mycelium _self-check`, guest services and reboot persistence, then
+repeats a previous-release -> candidate upgrade on a second clean overlay.
+Each scenario uses its own OVMF VARS copy and qcow2 overlay; the canonical image
+is read-only.
+
+Required release inputs:
+
+```sh
+export MYCELIUM_QEMU_IMAGE=/path/fungos-qemu-YYYYMMDD.qcow2
+export MYCELIUM_QEMU_IMAGE_SHA256=<pinned sha256>
+export MYCELIUM_QEMU_PREVIOUS=/path/mycelium-vPREV-x86_64-unknown-linux-musl.tar.gz
+export MYCELIUM_QEMU_PREVIOUS_SHA256=<pinned sha256>
+```
+
+`scripts/release.sh --qemu-image ... --previous-release ...` are equivalents.
+The candidate archive digest is computed and pinned by the gate and recorded in
+`dist/releases/vVERSION/qemu-acceptance/summary.json`; the summary is uploaded
+with the release. A missing image, previous archive, VFS receipt, or a failed
+stage refuses publish (no `--skip` switch for promotion).
+
+Machine-readable stages are `pass|fail|blocked|not-run`; required stages include
+image/candidate/previous verification, the resource lease, clean candidate boot,
+install, self-check, services, reboot, the previous->candidate upgrade matrix,
+and the VFS receipt. The report also records explicit blockers for the Bob
+builder registry and for runner credentials (self-hosted KVM/qemu-nbd/sudo).
+
+Resource use is bounded to one guest at a time under
+`$XDG_CACHE_HOME/mycelium-qemu-acceptance.lock`, with a 2 GiB headroom check and
+owner-load snapshot. Cleanup always tears down QEMU, qemu-nbd and mounts.
+
+Fast PR smoke is the existing CI job `release-gate-smoke`: shell/wiring checks
+only; it never claims boot acceptance. Full acceptance needs a self-hosted
+Linux runner with KVM, qemu-nbd, passwordless sudo and the pinned image; the
+GitHub-hosted runner is not sufficient and the gate reports that as a blocker.
+
+**Native acceptance is separate.** macOS signing/notarization and Windows
+packaging are not covered by this Linux guest gate; the summary reports
+`native_platforms` as `not-run` rather than a false pass.
