@@ -1169,9 +1169,8 @@ impl Mesh {
         membership: &Path,
         sequence: Option<u64>,
     ) -> Result<ReleaseManifest, AnyError> {
-        let release = self
-            .publish_artifact(binary, signing_key, version, channel, target)
-            .await?;
+        // Validate announcement inputs before publishing the legacy release,
+        // so a bad membership cannot leave a half-published update.
         let bytes = std::fs::read(binary)?;
         let membership: mycelium_peer_protocol::identity::IdentityRecord =
             serde_json::from_slice(&std::fs::read(membership)?)?;
@@ -1185,6 +1184,16 @@ impl Mesh {
                 .try_into()
                 .map_err(|_| "release signing key must be exactly 32 bytes")?,
         );
+        let fleet = self
+            .fleet_id
+            .as_deref()
+            .ok_or("MYCELIUM_FLEET_ID is required to announce an update")?;
+        if fleet != fleet_id {
+            return Err("announcement fleet differs from this daemon's fleet".into());
+        }
+        let release = self
+            .publish_artifact(binary, signing_key, version, channel, target)
+            .await?;
         let announcement = mycelium_peer_protocol::UpdateAnnouncement::sign(
             &key,
             fleet_id,
