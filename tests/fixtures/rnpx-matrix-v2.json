@@ -1,0 +1,425 @@
+{
+  "schema": "muse.acceptance.matrix.v2",
+  "matrix_version": "v2",
+  "generated_at": "2026-12-08T14:37:39.596221+00:00",
+  "candidate": {
+    "mycelium_archive_sha256": "a1396923a75f1d2789077c4b15657641502522ba9c0418630c4ce824c71b6a0e",
+    "fungos_image_sha256": "5b7bac010711241d7623ac2613ae67cd6e70467c769c185ce5ccd4f49f4b16dc"
+  },
+  "provenance": {
+    "source": "Marbles fpl/avery/marbles dependency records (child mycelium-rnpx) + scenarios/matrix-v2 runner rows",
+    "canonical_path": "fpl/architecture/decisions/2026-12-06-new-user-digital-sovereignty-acceptance-matrix.json",
+    "canonical": true,
+    "dependency_count": 38,
+    "note": "Matrix materialized because the path named by epic mycelium-rnpx was absent. Dependency rows are copied from authoritative Marbles records; receipts are null until a gate produces candidate-bound evidence. No row is inferred pass."
+  },
+  "required_stages": [
+    "image.verify",
+    "candidate.verify",
+    "previous.verify",
+    "resource.lease",
+    "clean.overlay",
+    "clean.boot",
+    "clean.candidate.install",
+    "clean.candidate.self_check",
+    "clean.services",
+    "clean.reboot",
+    "upgrade.overlay",
+    "upgrade.boot",
+    "upgrade.previous.install",
+    "upgrade.previous.self_check",
+    "upgrade.candidate.install",
+    "upgrade.candidate.self_check",
+    "upgrade.services",
+    "upgrade.reboot",
+    "receipts.vfs"
+  ],
+  "dependencies": [
+    {
+      "task_id": "mycelium-zwcj",
+      "title": "Per-version release gate: Fab/Bob CI and Agora QEMU",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-65gu",
+      "title": "Windows and macOS native acceptance (separate from QEMU Linux parity)",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-jeuv",
+      "title": "Recreate a revoked fleet node without duplicating identity",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-pw6w",
+      "title": "Agent remediation for default owner capabilities",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-atfi",
+      "title": "First-party Spore install, update and rollback acceptance",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-qagp",
+      "title": "Durable personalized patch via agent",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-7a3x",
+      "title": "Commercial provider isolation, exit and offline local continuity",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-6sjb",
+      "title": "Upgrade from prior supported release",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-pbh9",
+      "title": "Uninstall and residue-free removal",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-2qe6",
+      "title": "Release acceptance evidence and disposable teardown",
+      "status": "open",
+      "acceptance_state": "blocked",
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-32cr",
+      "title": "P0: end-to-end install+join from stock OS blocked on Linux release; agora-pilot/enrollment coordination",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-bxjn",
+      "title": "P0: signed release has no Linux archive (latest v0.1.4 is darwin-only)",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-5xzp",
+      "title": "P0: Linux-bearing releases (v0.1.3/v0.1.1) are unsigned and refused by the installer",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-hmi3",
+      "title": "P0: installer exits 1 silently when the release has no platform archive",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-85pg",
+      "title": "Installer customization flags missing (name, site, scope, sharing, unibus/mush/canvas/iroh-tun)",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-9azf",
+      "title": "Installer platform gaps: Windows unsupported, Intel macOS has no asset",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-eaqv",
+      "title": "QEMU fleet experiment harness (2x3) with fixtures + fault injection",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-2kiy",
+      "title": "P0 user-facing local fleet create/invite/join (QEMU) + bootstrap installer contract",
+      "status": "review",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-9vcg",
+      "title": "Canonical fleet/tenant identity and multi-fleet membership",
+      "status": "review",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-zpgb",
+      "title": "Integrate portable fleet identity into daemon and transport runtime",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-pdnh",
+      "title": "Enrollment, key rotation, revocation epochs and ghost peer retirement",
+      "status": "review",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-ybsz",
+      "title": "Owner default capability exposure: compute, hardware inventory, VFS namespace, spores, Unibus, Iroh",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-63cz",
+      "title": "Consent verb for sensitive capabilities (request/grant/revoke, no new registry)",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-gcxn",
+      "title": "Step-up verifier: WebAuthn RP assertion with UV on top of fpl-auth",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-zdtu",
+      "title": "P0: encrypted VFS+Records checkpoint backup and fresh-fleet restore",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "fpl-conv-vfs-retrieval-backup",
+      "title": "VFS retrieval and backup acceptance gate",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "shared-infra-d1h",
+      "title": null,
+      "status": "missing",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "shared-infra-59g2",
+      "title": "Run a disposable Shroud checkpoint/restore acceptance",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-s9f2",
+      "title": "Mycelium recipe gallery and Soil agent workflow docs",
+      "status": "review",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "shared-infra-5wpf",
+      "title": "TREK MCP: Store recipe registration, provisioning and revocation",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "FuturePresentLabs/FuturePresentLabs-7y36",
+      "title": "VFS Resilio-style durable peer sync and Sync Spore status",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-ng3c",
+      "title": "Colony native Soil/Spore migration",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-8kkb",
+      "title": "Colony native Spore UI over soil:agents and soil:records",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-5x9p",
+      "title": "Native management peer isolation and circuit breakers",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-puzt",
+      "title": "Acceptance gate: no direct tailnet listeners; *.myc Spore-only",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-527q",
+      "title": "Canonical frontdoor TLS and route authorization policy",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "wa-canary-updater",
+      "title": "Alpha gate: canary channel, signed updates and rollback",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    },
+    {
+      "task_id": "mycelium-5dpr",
+      "title": "Reliability six-node soak, rollback and SLO acceptance gate",
+      "status": "open",
+      "acceptance_state": null,
+      "required": true,
+      "receipt": null
+    }
+  ],
+  "rows": [
+    {
+      "id": "stock.debian_clean_install",
+      "gate": "clean stock Debian install from the signed artifact",
+      "runner_gate": "boot.mycelium_cli"
+    },
+    {
+      "id": "stock.ubuntu_clean_install",
+      "gate": "clean stock Ubuntu install from the signed artifact",
+      "runner_gate": "stock.ubuntu_base"
+    },
+    {
+      "id": "identity.independent_principal",
+      "gate": "independent principal/IdP, no FPL authority",
+      "runner_gate": "principals.independent",
+      "blocked_cause": "image ships no openssl binary -> enroll init ENOENT (proven)"
+    },
+    {
+      "id": "fleet.create_join",
+      "gate": "fleet create and join by a second and third node",
+      "runner_gate": "installer.public_join",
+      "blocked_cause": "image ships no openssl binary -> enroll init ENOENT (proven)"
+    },
+    {
+      "id": "fleet.revoke_recreate",
+      "gate": "revoke a node and recreate it with a new identity",
+      "runner_gate": "credential.stale_revoke",
+      "blocked_cause": "image ships no openssl binary -> enroll init ENOENT (proven)"
+    },
+    {
+      "id": "owner.defaults",
+      "gate": "owner default capabilities without manual toggles",
+      "runner_gate": "installer.owner_defaults"
+    },
+    {
+      "id": "agent.remediation",
+      "gate": "agent discovers and remediates a denied capability",
+      "runner_gate": "agent.patch_persistence"
+    },
+    {
+      "id": "consent.step_up",
+      "gate": "consent step-up on a trusted device for a sensitive op",
+      "runner_gate": "consent.step_up"
+    },
+    {
+      "id": "unibus.authorized_op",
+      "gate": "authorized Unibus service operation",
+      "runner_gate": "unibus.authorized_op"
+    },
+    {
+      "id": "vfs_records.backup_restore",
+      "gate": "encrypted VFS+Records backup, destroy-all, restore",
+      "runner_gate": "storage.backup_restore"
+    },
+    {
+      "id": "spore.lifecycle",
+      "gate": "first-party Spore install/update/rollback",
+      "runner_gate": "spore.lifecycle"
+    },
+    {
+      "id": "provider.isolation_exit",
+      "gate": "commercial provider isolation/exit with offline continuity",
+      "runner_gate": "provider.external_grant_deny"
+    },
+    {
+      "id": "release.upgrade",
+      "gate": "upgrade from the previous supported release",
+      "runner_gate": "release.upgrade_uninstall",
+      "blocked_cause": "image ships no openssl binary -> enroll init ENOENT (proven)"
+    },
+    {
+      "id": "release.uninstall",
+      "gate": "uninstall leaves no residue",
+      "runner_gate": "release.upgrade_uninstall",
+      "blocked_cause": "image ships no openssl binary -> enroll init ENOENT (proven)"
+    },
+    {
+      "id": "evidence.teardown",
+      "gate": "evidence produced and environment torn down",
+      "runner_gate": "teardown.clean"
+    }
+  ]
+}

@@ -43,6 +43,7 @@ QEMU_IMAGE_SHA=${MYCELIUM_QEMU_IMAGE_SHA256:-}
 QEMU_PREVIOUS=${MYCELIUM_QEMU_PREVIOUS:-}
 QEMU_PREVIOUS_SHA=${MYCELIUM_QEMU_PREVIOUS_SHA256:-}
 QEMU_ACCEPTANCE_OUT=${MYCELIUM_QEMU_ACCEPTANCE_OUT:-}
+QEMU_MATRIX=${MYCELIUM_QEMU_MATRIX:-}
 QEMU_REQUIRE_VFS=${MYCELIUM_QEMU_REQUIRE_VFS:-1}
 # One target dir per machine, not per checkout. A release build of this
 # workspace is several gigabytes, and one per worktree fills a disk long before
@@ -159,6 +160,7 @@ QEMU release acceptance (required for --publish and --mesh):
   --previous-release PATH    previous signed x86_64 Linux release archive
   --previous-release-sha256 SHA
                              pinned previous archive digest
+  --qemu-matrix PATH         canonical rnpx matrix v2 (38 dependencies, required stages)
   Env equivalents: MYCELIUM_QEMU_IMAGE, MYCELIUM_QEMU_IMAGE_SHA256,
   MYCELIUM_QEMU_PREVIOUS, MYCELIUM_QEMU_PREVIOUS_SHA256.
   The gate boots a clean OVMF guest, installs the candidate, checks services and
@@ -197,6 +199,7 @@ while [ $# -gt 0 ]; do
         --qemu-image-sha256) QEMU_IMAGE_SHA=$2; shift 2 ;;
         --previous-release) QEMU_PREVIOUS=$2; shift 2 ;;
         --previous-release-sha256) QEMU_PREVIOUS_SHA=$2; shift 2 ;;
+        --qemu-matrix) QEMU_MATRIX=$2; shift 2 ;;
         --signing-key) [ $# -ge 2 ] || die "--signing-key needs a path"; SIGNING_KEY=$2; shift 2 ;;
         --manifest-signing-key) [ $# -ge 2 ] || die "--manifest-signing-key needs a path"; MANIFEST_SIGNING_KEY=$2; shift 2 ;;
         --remote-host) [ $# -ge 2 ] || die "--remote-host needs a host"; REMOTE_HOST=$2; shift 2 ;;
@@ -630,6 +633,8 @@ qemu_acceptance() {
     [ -f "$QEMU_IMAGE" ] || die "QEMU image not found: $QEMU_IMAGE"
     [ -n "$QEMU_IMAGE_SHA" ] || QEMU_IMAGE_SHA=$(sha256_file "$QEMU_IMAGE")
     [ -n "$QEMU_PREVIOUS" ] || die "MYCELIUM_QEMU_PREVIOUS (previous release archive) is required for the upgrade matrix"
+    [ -n "$QEMU_MATRIX" ] || die "MYCELIUM_QEMU_MATRIX (canonical rnpx matrix v2) is required; promotion cannot be inferred"
+    [ -f "$QEMU_MATRIX" ] || die "canonical matrix not found: $QEMU_MATRIX"
     [ -f "$QEMU_PREVIOUS" ] || die "previous release archive not found: $QEMU_PREVIOUS"
     [ -n "$QEMU_PREVIOUS_SHA" ] || QEMU_PREVIOUS_SHA=$(sha256_file "$QEMU_PREVIOUS")
     local candidate
@@ -640,7 +645,7 @@ qemu_acceptance() {
     [ "$QEMU_REQUIRE_VFS" = 0 ] && vfs_args=(--no-require-vfs)
     local out="$stage"; [ -n "$QEMU_ACCEPTANCE_OUT" ] && out="$QEMU_ACCEPTANCE_OUT"
     say "Running full-slice QEMU acceptance before promotion"
-    if ! "$ROOT/scripts/release-qemu-acceptance.sh"         --candidate "$candidate" --candidate-sha256 "$candidate_sha"         --previous "$QEMU_PREVIOUS" --previous-sha256 "$QEMU_PREVIOUS_SHA"         --image "$QEMU_IMAGE" --image-sha256 "$QEMU_IMAGE_SHA"         --promotion "${vfs_args[@]}" --out "$out" \
+    if ! "$ROOT/scripts/release-qemu-acceptance.sh"         --candidate "$candidate" --candidate-sha256 "$candidate_sha"         --previous "$QEMU_PREVIOUS" --previous-sha256 "$QEMU_PREVIOUS_SHA"         --image "$QEMU_IMAGE" --image-sha256 "$QEMU_IMAGE_SHA"         --promotion --matrix "$QEMU_MATRIX" "${vfs_args[@]}" --out "$out" \
         --receipt-prefix "mycelium/releases/v$VERSION/qemu-acceptance"; then
         die "QEMU acceptance failed for $VERSION; refusing to publish or promote"
     fi

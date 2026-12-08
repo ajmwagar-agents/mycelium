@@ -217,6 +217,11 @@ export MYCELIUM_QEMU_PREVIOUS_SHA256=<pinned sha256>
 ```
 
 `scripts/release.sh --qemu-image ... --previous-release ...` are equivalents.
+The canonical rnpx matrix v2 must also be supplied
+(`MYCELIUM_QEMU_MATRIX` / `--qemu-matrix`): 38 dependency rows with receipts
+bound to the candidate digest plus the required stages. A partial slice run is
+recorded as `partial` with `promotion:false`; only a complete matrix with all
+required stages and candidate-bound receipts may emit `promotion:true`.
 The candidate archive digest is computed and pinned by the gate and recorded in
 `dist/releases/vVERSION/qemu-acceptance/summary.json`; the summary is uploaded
 with the release. A missing image, previous archive, VFS receipt, or a failed

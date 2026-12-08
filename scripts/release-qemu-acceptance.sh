@@ -31,6 +31,9 @@ PROMOTION=0
 CANDIDATE_VERSION=
 PREVIOUS_VERSION=
 REQUIRE_VFS=${MYCELIUM_QEMU_REQUIRE_VFS:-1}
+MATRIX=${MYCELIUM_QEMU_MATRIX:-}
+MATRIX_CHECK=0
+PARTIAL_EVIDENCE=0
 RECEIPT_PREFIX=${MYCELIUM_QEMU_RECEIPT_PREFIX:-}
 MEM_MB=2048
 VCPU=2
@@ -70,6 +73,9 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift 2 ;;
     --receipt-prefix) RECEIPT_PREFIX=$2; shift 2 ;;
     --promotion) PROMOTION=1; shift ;;
+    --matrix) MATRIX=$2; shift 2 ;;
+    --matrix-check) MATRIX_CHECK=1; shift ;;
+    --partial-evidence) PARTIAL_EVIDENCE=1; shift ;;
     --smoke) SMOKE=1; shift ;;
     --require-vfs) REQUIRE_VFS=1; shift ;;
     --no-require-vfs) REQUIRE_VFS=0; shift ;;
@@ -87,55 +93,6 @@ exec > >(tee -a "$LOG") 2>&1
 stage() { printf '%s\t%s\t%s\n' "$1" "$2" "${3//$'\t'/ }" >> "$STAGE_TSV"; printf '%-34s %-8s %s\n' "$1" "$2" "${3:-}"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 sha() { sha256sum "$1" | awk '{print $1}'; }
-
-finalize() {
-  python3 - "$OUT" "$STAGE_TSV" "$IMAGE" "$IMAGE_SHA" "$CANDIDATE" "$CANDIDATE_SHA" "$PREVIOUS" "$PREVIOUS_SHA" "$SMOKE" "$PROMOTION" "${CANDIDATE_VERSION:-}" <<'PY'
-import json, sys, datetime, os
-out, tsv, image, image_sha, candidate, candidate_sha, previous, previous_sha, smoke, promotion, cver = sys.argv[1:]
-stages = []
-if os.path.exists(tsv):
-    for line in open(tsv):
-        parts = line.rstrip("\n").split("\t")
-        if len(parts) >= 2:
-            stages.append({"stage": parts[0], "status": parts[1], "detail": parts[2] if len(parts) > 2 else ""})
-required = [
-    "image.verify", "candidate.verify", "previous.verify", "resource.lease",
-    "clean.overlay", "clean.boot", "clean.candidate.install", "clean.candidate.self_check",
-    "clean.services", "clean.reboot",
-    "upgrade.overlay", "upgrade.boot", "upgrade.previous.install", "upgrade.previous.self_check",
-    "upgrade.candidate.install", "upgrade.candidate.self_check", "upgrade.services", "upgrade.reboot",
-    "receipts.vfs",
-]
-if smoke == "1":
-    status = "smoke-pass" if all(s["status"] != "fail" for s in stages) else "smoke-fail"
-    required = ["image.verify", "candidate.verify"]
-else:
-    statuses = {s["stage"]: s["status"] for s in stages}
-    missing = [name for name in required if statuses.get(name) != "pass"]
-    status = "pass" if not missing else "fail"
-data = {
-    "schema": "mycelium.release.qemu-acceptance.v1",
-    "status": status,
-    "mode": "smoke" if smoke == "1" else "full",
-    "promotion": promotion == "1",
-    "candidate": {"archive": candidate, "sha256": candidate_sha, "version": cver},
-    "previous": {"archive": previous or None, "sha256": previous_sha or None},
-    "image": {"path": image, "sha256": image_sha, "boot": "ovmf-disk", "host_kernel": False},
-    "stages": stages,
-    "native_platforms": {"macos": "not-run (separate native lane)", "windows": "not-run (separate native lane)"},
-    "blockers": [{"stage": s["stage"], "detail": s["detail"]} for s in stages if s["status"] == "blocked"],
-    "bob": {"registry": next((s["detail"] for s in stages if s["stage"] == "bob.registry"), "not-run"), "note": "release.sh builds through fpl-bob; gate does not dispatch builds"},
-    "runner": {"credentials": next((s["detail"] for s in stages if s["stage"] == "runner.credentials"), "not-run"), "note": "full gate requires passwordless sudo, qemu-nbd, /dev/kvm and the pinned image; CI smoke is static only"},
-    "marbles": {"apply": False, "depends_on": required if smoke != "1" else [], "note": "evidence DAG only; this gate does not mutate shared Marbles tasks"},
-    "not_published": True,
-    "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-}
-if smoke != "1":
-    data["required_failed"] = missing
-json.dump(data, open(os.path.join(out, "summary.json"), "w"), indent=2)
-print(json.dumps(data, indent=2))
-PY
-}
 free_nbd() {
   local n
   for n in $(seq 0 15); do
@@ -145,15 +102,94 @@ free_nbd() {
   done
   return 1
 }
-cleanup() {
-  [ -n "${QEMU_PID:-}" ] && kill "$QEMU_PID" 2>/dev/null || true
-  [ -n "${QEMU_PID:-}" ] && sleep 1 && kill -9 "$QEMU_PID" 2>/dev/null || true
-  if [ -n "${MOUNT_DIR:-}" ]; then sudo -n umount "$MOUNT_DIR" 2>/dev/null || true; rmdir "$MOUNT_DIR" 2>/dev/null || true; fi
-  if [ -n "${NBD_DEV:-}" ]; then sudo -n qemu-nbd -d "$NBD_DEV" >/dev/null 2>&1 || true; fi
-  QEMU_PID=; NBD_DEV=; MOUNT_DIR=
+
+finalize() {
+  python3 - "$OUT" "$STAGE_TSV" "$IMAGE" "$IMAGE_SHA" "$CANDIDATE" "$CANDIDATE_SHA" "$PREVIOUS" "$PREVIOUS_SHA" "$SMOKE" "$PROMOTION" "${CANDIDATE_VERSION:-}" "$MATRIX" "$MATRIX_CHECK" "$PARTIAL_EVIDENCE" <<'PY'
+import json, sys, datetime, os
+(out, tsv, image, image_sha, candidate, candidate_sha, previous, previous_sha,
+ smoke, promotion, cver, matrix_path, matrix_check, partial) = sys.argv[1:]
+stages = []
+if os.path.exists(tsv):
+    for line in open(tsv):
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) >= 2:
+            stages.append({"stage": parts[0], "status": parts[1], "detail": parts[2] if len(parts) > 2 else ""})
+matrix = {}
+if os.path.exists(os.path.join(out, "matrix-eval.json")):
+    try: matrix = json.load(open(os.path.join(out, "matrix-eval.json")))
+    except Exception: matrix = {}
+run_required = [
+    "image.verify", "candidate.verify", "previous.verify", "resource.lease",
+    "clean.overlay", "clean.boot", "clean.candidate.install", "clean.candidate.self_check",
+    "clean.services", "clean.reboot",
+    "upgrade.overlay", "upgrade.boot", "upgrade.previous.install", "upgrade.previous.self_check",
+    "upgrade.candidate.install", "upgrade.candidate.self_check", "upgrade.services", "upgrade.reboot",
+    "receipts.vfs",
+]
+statuses = {s["stage"]: s["status"] for s in stages}
+run_missing = [name for name in run_required if statuses.get(name) != "pass"]
+run_ok = not run_missing
+matrix_ok = bool(matrix.get("ok"))
+promotion_allowed = matrix_ok and run_ok and smoke != "1" and matrix_check != "1"
+if matrix_check == "1":
+    status = "matrix-pass" if matrix_ok else "matrix-fail"
+elif smoke == "1":
+    status = "smoke-pass" if all(s["status"] != "fail" for s in stages) else "smoke-fail"
+elif run_ok and matrix_ok:
+    status = "pass"
+elif promotion == "1":
+    status = "blocked" if matrix.get("dependency_blocked") or matrix.get("stage_missing") else "fail"
+else:
+    status = "partial" if run_ok else "fail"
+required = run_required
+missing = list(run_missing)
+for key in ("missing_dependencies", "missing_receipts", "stage_missing", "stage_failed"):
+    for item in matrix.get(key, []) or []:
+        if item not in missing:
+            missing.append(f"{key}:{item}")
+data = {
+    "schema": "mycelium.release.qemu-acceptance.v1",
+    "status": status,
+    "mode": "matrix-check" if matrix_check == "1" else ("smoke" if smoke == "1" else "full"),
+    "promotion": promotion_allowed,
+    "promotion_requested": promotion == "1",
+    "qualification": "full" if promotion_allowed else ("partial" if run_ok and not matrix_ok else status),
+    "candidate": {"archive": candidate, "sha256": candidate_sha, "version": cver},
+    "previous": {"archive": previous or None, "sha256": previous_sha or None},
+    "image": {"path": image, "sha256": image_sha, "boot": "ovmf-disk", "host_kernel": False},
+    "matrix": matrix,
+    "stages": stages,
+    "native_platforms": {"macos": "not-run (separate native lane)", "windows": "not-run (separate native lane)"},
+    "blockers": [{"stage": s["stage"], "detail": s["detail"]} for s in stages if s["status"] == "blocked"],
+    "bob": {"registry": next((s["detail"] for s in stages if s["stage"] == "bob.registry"), "not-run"), "note": "release.sh builds through fpl-bob; gate does not dispatch builds"},
+    "runner": {"credentials": next((s["detail"] for s in stages if s["stage"] == "runner.credentials"), "not-run"), "note": "full gate requires passwordless sudo, qemu-nbd, /dev/kvm and the pinned image; CI smoke is static only"},
+    "marbles": {"apply": False, "depends_on": required if smoke != "1" else [], "note": "evidence DAG only; this gate does not mutate shared Marbles tasks"},
+    "not_published": True,
+    "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT TERM
+if matrix_check != "1" and smoke != "1":
+    data["required_failed"] = missing
+json.dump(data, open(os.path.join(out, "summary.json"), "w"), indent=2)
+print(json.dumps(data, indent=2))
+PY
+}
+
+# Matrix-only validation for CI/regression tests. It never boots.
+if [ "$MATRIX_CHECK" = 1 ]; then
+  if [ -z "$MATRIX" ] || [ ! -f "$MATRIX" ]; then
+    stage matrix.verify fail "canonical matrix missing: ${MATRIX:-unset}"
+    finalize; exit 1
+  fi
+  if [ -z "$CANDIDATE_SHA" ]; then
+    stage matrix.verify fail "candidate sha256 is required for matrix binding"
+    finalize; exit 1
+  fi
+  python3 "$ROOT/scripts/lib/matrix_eval.py" "$MATRIX" "$CANDIDATE_SHA" - >"$OUT/matrix-eval.json" || true
+  ok=$(python3 -c "import json,sys;print(1 if json.load(open(sys.argv[1])).get('ok') else 0)" "$OUT/matrix-eval.json" 2>/dev/null || echo 0)
+  if [ "$ok" = 1 ]; then stage matrix.verify pass "38 dependencies and receipts bound to candidate"; else stage matrix.verify fail "$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('reason'))" "$OUT/matrix-eval.json" 2>/dev/null)"; fi
+  finalize
+  [ "$ok" = 1 ] && exit 0 || exit 1
+fi
 
 # static validation is always required
 static_ok=1
@@ -266,12 +302,18 @@ exec 9>"$LLOCK"
 flock -w 120 9 || { stage resource.lease blocked "lease lock busy"; finalize; exit 1; }
 avail=$(free -m | awk '/^Mem:/{print $7}'); load=$(awk '{print $1}' /proc/loadavg)
 other_qemu=$(pgrep -c -f 'qemu-system.*fungos|qemu-system.*myc-gate' 2>/dev/null || true); other_qemu=${other_qemu:-0}
-if [ "$other_qemu" -gt 0 ] || [ "${avail:-0}" -lt $((MEM_MB + 2048)) ]; then
-  stage resource.lease blocked "other_qemu=$other_qemu available=${avail}MiB load=$load"
+waited_ms=0
+while { [ "${other_qemu:-0}" -gt 0 ] || [ "${avail:-0}" -lt $((MEM_MB + 2048)) ]; } && [ "$waited_ms" -lt 300000 ]; do
+  sleep 5; waited_ms=$((waited_ms + 5000))
+  other_qemu=$(pgrep -c -f 'qemu-system.*fungos|qemu-system.*myc-gate' 2>/dev/null || true); other_qemu=${other_qemu:-0}
+  avail=$(free -m | awk '/^Mem:/{print $7}')
+done
+if [ "${other_qemu:-0}" -gt 0 ] || [ "${avail:-0}" -lt $((MEM_MB + 2048)) ]; then
+  stage resource.lease blocked "other_qemu=$other_qemu available=${avail}MiB load=$load waited_ms=$waited_ms"
   finalize; exit 1
 fi
 fc=$(pgrep -c firecracker 2>/dev/null || true); shroud=$(pgrep -c -f '/usr/local/bin/shroud ' 2>/dev/null || true)
-stage resource.lease pass "mem=${MEM_MB} vcpu=${VCPU} available=${avail}MiB load=$load firecracker=${fc:-0} shroud=${shroud:-0} lock=$LLOCK"
+stage resource.lease pass "mem=${MEM_MB} vcpu=${VCPU} available=${avail}MiB load=$load firecracker=${fc:-0} shroud=${shroud:-0} waited_ms=$waited_ms lock=$LLOCK"
 stage container.clean pass "fresh OVMF VARS + qcow2 overlay per scenario"
 
 # immutable base copy (qemu-nbd may hold the canonical image; -U reads shared)
@@ -407,9 +449,23 @@ else
   stage receipts.vfs pass "prefix=$prefix"
 fi
 
+# Canonical rnpx matrix v2: 38 dependency receipts, bound to this candidate.
+python3 "$ROOT/scripts/lib/matrix_eval.py" "$MATRIX" "$CANDIDATE_SHA" "$STAGE_TSV" >"$OUT/matrix-eval.json" 2>/dev/null || true
+matrix_ok=$(python3 -c "import json,sys;print(1 if json.load(open(sys.argv[1])).get('ok') else 0)" "$OUT/matrix-eval.json" 2>/dev/null || echo 0)
+if [ "$matrix_ok" = 1 ]; then
+  stage matrix.verify pass "38 dependencies and receipts bound to candidate"
+else
+  stage matrix.verify fail "$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('reason'))" "$OUT/matrix-eval.json" 2>/dev/null || echo 'matrix missing/incomplete')"
+fi
+
+
 finalize
 if [ "$receipt_ok" = 1 ] && [ -n "$FUNGOS_VFS" ]; then
   "$FUNGOS_VFS" put --root "$VFS_ROOT" "$OUT/summary.json" "$prefix/summary.json" >/dev/null 2>&1 || true
 fi
 status=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['status'])" "$OUT/summary.json")
-[ "$status" = pass ] && exit 0 || [ "$status" = smoke-pass ] && exit 0 || exit 1
+if [ "$MATRIX_CHECK" = 1 ]; then [ "$status" = matrix-pass ] && exit 0 || exit 1; fi
+if [ "$SMOKE" = 1 ]; then [ "$status" = smoke-pass ] && exit 0 || exit 1; fi
+if [ "$PROMOTION" = 1 ]; then [ "$status" = pass ] && exit 0 || exit 1; fi
+if [ "$PARTIAL_EVIDENCE" = 1 ]; then [ "$status" = partial ] || [ "$status" = pass ] && exit 0 || exit 1; fi
+[ "$status" = pass ] && exit 0 || exit 1
