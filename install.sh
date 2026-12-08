@@ -525,6 +525,18 @@ fetch_release() {
     note "verified $archive (sha256 ${expected:0:12})"
 }
 
+verify_installed_binary() {
+    [ -n "${BIN_SRC:-}" ] && [ -f "$BIN_SRC/mycelium" ] || return 0
+    expected=$(sha256_file "$BIN_SRC/mycelium")
+    for candidate in "$BIN_DIR/mycelium" "$LOCAL_BIN/mycelium"; do
+        [ -x "$candidate" ] || continue
+        actual=$(sha256_file "$candidate")
+        [ "$actual" = "$expected" ] \
+            || die "installed $candidate does not match the staged payload (expected $expected, got $actual)"
+    done
+    note "installed mycelium matches staged payload (sha256 ${expected:0:12})"
+}
+
 install_mycelium() {
     if [ "$DRY_RUN" = 1 ]; then
         if [ -n "$RELEASE_VERSION" ]; then
@@ -571,6 +583,7 @@ install_mycelium() {
     if [ -f "$BIN_SRC/mycelium-dns-resolver" ] && [ ! -L "$LOCAL_BIN/mycelium-dns-resolver" ]; then
         install_atomic "$BIN_SRC/mycelium-dns-resolver" "$LOCAL_BIN/mycelium-dns-resolver"
     fi
+    verify_installed_binary
     if [ -n "$RELEASE_DIR" ]; then
         rm -rf "$RELEASE_DIR"
         RELEASE_DIR=
@@ -2286,6 +2299,37 @@ resume_updater() {
     fi
 }
 
+existing_install_version() {
+    for candidate in "$BIN_DIR/mycelium" "$LOCAL_BIN/mycelium"; do
+        [ -x "$candidate" ] || continue
+        line=$(env MYCELIUM_HOME="$MYCELIUM_HOME" MYCELIUM_NO_AUTOSTART=1 "$candidate" _self-check 2>/dev/null | head -1 || true)
+        case "$line" in
+            mycelium\ *) printf '%s\n' "$line"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+existing_install_channel() {
+    for path in "$MYCELIUM_HOME/update-policy.json" "$MYCELIUM_HOME/release-source.json"; do
+        [ -f "$path" ] || continue
+        channel=$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$path" | head -1)
+        [ -n "$channel" ] && { printf '%s\n' "$channel"; return 0; }
+    done
+    return 1
+}
+
+report_existing_install() {
+    existing=$(existing_install_version) || return 0
+    existing_channel=$(existing_install_channel || true)
+    note "existing install: $existing${existing_channel:+ on channel $existing_channel}"
+    if [ -z "$existing_channel" ] || [ "$existing_channel" = "$CHANNEL" ]; then
+        note "same track: this run updates/repairs in place; VFS, identity, settings, other channel and launch services are preserved"
+    else
+        note "existing track is $existing_channel; this run targets $CHANNEL and leaves the other track intact"
+    fi
+}
+
 main() {
     parse_args "$@"
     apply_channel
@@ -2332,6 +2376,7 @@ main() {
     say "Mycelium installer"
     note "home: $MYCELIUM_HOME"
     note "binaries: $BIN_DIR and $LOCAL_BIN"
+    report_existing_install
     choose VPN yes "Install the IPv6 iroh-tun VPN? (needs sudo)"
     if [ "$VPN" = yes ]; then
         if [ "$(id -u)" -ne 0 ] && [ "$DRY_RUN" = 0 ] && ! have_tty; then

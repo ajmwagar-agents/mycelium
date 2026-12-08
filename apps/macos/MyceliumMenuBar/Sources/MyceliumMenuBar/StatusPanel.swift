@@ -18,6 +18,10 @@ struct StatusPanel: View {
                     .padding(.top, 8)
             }
             stateRows
+            if model.update.checked || !model.update.progress.isEmpty {
+                Divider().padding(.top, 6)
+                updateSection
+            }
             if !model.peers.isEmpty {
                 Divider().padding(.top, 6)
                 peersSection
@@ -184,6 +188,64 @@ struct StatusPanel: View {
         .padding(.vertical, 3)
     }
 
+    private var updateSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("UPDATE")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Text(model.update.channel)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
+            updateRow("Installed", model.update.installedVersion)
+            updateRow("Available", model.update.availableVersion)
+            if !model.update.progress.isEmpty {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.small)
+                    Text(model.update.progress)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let error = model.update.lastError, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: 10))
+                    .foregroundStyle(model.update.needsPermission ? .orange : .red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Button("Check for Updates") { model.checkForUpdates() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.busy)
+                if model.update.available {
+                    Button("Install Update") { model.installUpdate() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(model.busy || !model.update.canInstall)
+                }
+                Spacer()
+            }
+            .padding(.top, 2)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+    }
+
+    private func updateRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(value)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .font(.system(size: 11))
+    }
+
     private var peersSection: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text("FLEET")
@@ -233,6 +295,15 @@ struct StatusPanel: View {
             menuAction("Open Store", icon: "bag") { MyceliumCLI.open("https://store.myc/") }
             menuAction("Spores…", icon: "square.grid.2x2") {
                 LaneWindows.shared.showSpores()
+            }
+            Divider().padding(.vertical, 3)
+            menuAction("Check for Updates", icon: "arrow.triangle.2.circlepath") {
+                model.checkForUpdates()
+            }
+            if model.update.available {
+                menuAction("Install Update \(model.update.availableVersion)", icon: "arrow.down.circle") {
+                    model.installUpdate()
+                }
             }
             Divider().padding(.vertical, 3)
             menuAction("Quit Mycelium", icon: "power") { NSApp.terminate(nil) }

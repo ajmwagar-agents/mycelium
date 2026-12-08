@@ -207,7 +207,9 @@ curl -fsSL https://raw.githubusercontent.com/mycelium-linux/mycelium/master/inst
 # Core and DNS only, no enrollment
 ./install.sh --no-enroll --no-vpn --no-vfs --no-soil --no-bob --no-operator
 
-# Existing node: update binaries and restart the daemon, no enrollment
+# Existing node: update/repair binaries and restart the daemon, no enrollment
+# The installer reports the existing version/channel first and keeps the other
+# channel, VFS, identity, settings and launch services intact.
 ./install.sh --no-enroll --no-vpn
 
 # Keep the signed update channel enabled for a local build

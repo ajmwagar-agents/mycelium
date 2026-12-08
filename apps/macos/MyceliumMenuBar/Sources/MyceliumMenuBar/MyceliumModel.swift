@@ -26,6 +26,27 @@ struct PeerRow: Identifiable, Hashable {
     }
 }
 
+struct UpdateStatus: Equatable {
+    var checked = false
+    var channel = LaneProfile.current.updateChannel
+    var installedVersion = "—"
+    var availableVersion = "—"
+    var installedDigest = ""
+    var availableDigest = ""
+    var target = ""
+    var available = false
+    var channelMatches = true
+    var downgrade = false
+    var activation = "unrecorded"
+    var progress = ""
+    var lastError: String?
+    var needsPermission = false
+
+    var canInstall: Bool {
+        available && channelMatches && !downgrade && installedVersion != availableVersion
+    }
+}
+
 struct Spore: Identifiable, Hashable {
     let id: String
     let name: String
@@ -69,6 +90,7 @@ final class MyceliumModel: ObservableObject {
     @Published var spores: [Spore] = []
     @Published var busy = false
     @Published var lastError: String?
+    @Published var update = UpdateStatus()
     @Published var lastRefresh = Date.distantPast
 
     private var refreshing = false
@@ -138,15 +160,19 @@ final class MyceliumModel: ObservableObject {
                 : MyceliumCLI.run(["iroh-tun", "status", "--json"])
             async let front = MyceliumCLI.run(["frontdoor", "status", "--json"])
             async let selfCheck = MyceliumCLI.run(["_self-check"])
+            async let updateResult = MyceliumCLI.run([
+                "update", "status", "--channel", LaneProfile.current.updateChannel, "--json",
+            ])
 
-            let (nodeResult, fleetResult, tunnelResult, frontResult, checkResult) =
-                await (node, fleet, tunnel, front, selfCheck)
+            let (nodeResult, fleetResult, tunnelResult, frontResult, checkResult, updateState) =
+                await (node, fleet, tunnel, front, selfCheck, updateResult)
 
             applyNode(nodeResult)
             applyFleet(fleetResult)
             applyTunnel(tunnelResult)
             applyFrontdoor(frontResult)
             applySelfCheck(checkResult)
+            applyUpdateStatus(updateState)
             loadSpores()
             lastRefresh = Date()
         }
@@ -255,6 +281,137 @@ final class MyceliumModel: ObservableObject {
         }
         if let relays = value["public_relays"] as? Bool {
             publicRelays = relays
+        }
+    }
+
+    private func applyUpdateStatus(_ result: CommandResult) {
+        if busy && !update.progress.isEmpty { return }
+        var next = update
+        next.checked = true
+        next.channel = LaneProfile.current.updateChannel
+        guard result.ok, let root = result.json as? [String: Any],
+              let release = root["release"] as? [String: Any] else {
+            next.available = false
+            next.progress = ""
+            let friendly = Self.friendlyUpdateError(result)
+            next.lastError = friendly.message
+            next.needsPermission = friendly.needsPermission
+            update = next
+            return
+        }
+        let activation = root["activation"] as? [String: Any] ?? [:]
+        let releaseVersion = release["version"] as? String ?? "—"
+        let releaseChannel = release["channel"] as? String ?? next.channel
+        let installedVersion = activation["release_version"] as? String ?? "—"
+        let target = release["target"] as? String ?? ""
+        let artifactAvailable = root["available"] as? Bool ?? false
+        let digest = release["artifact_digest"] as? String ?? ""
+        let installed = root["installed_digest"] as? String ?? ""
+        next.installedVersion = installedVersion
+        next.availableVersion = releaseVersion
+        next.installedDigest = installed
+        next.availableDigest = digest
+        next.target = target
+        next.activation = activation["activation_state"] as? String ?? "unrecorded"
+        next.channelMatches = releaseChannel == LaneProfile.current.updateChannel
+        next.downgrade = Self.versionIsOlder(releaseVersion, than: installedVersion)
+        next.available = artifactAvailable && next.channelMatches && !next.downgrade
+            && releaseVersion != installedVersion
+        next.progress = ""
+        next.needsPermission = false
+        if !next.channelMatches {
+            next.lastError = "release channel \(releaseChannel) does not match this tray's \(next.channel) channel"
+        } else if next.downgrade {
+            next.lastError = "release \(releaseVersion) is older than installed \(installedVersion); downgrade is not offered"
+        } else if let error = activation["last_error"] as? String, !error.isEmpty {
+            next.lastError = error
+        } else {
+            next.lastError = nil
+        }
+        update = next
+    }
+
+    private static func friendlyUpdateError(_ result: CommandResult) -> (message: String, needsPermission: Bool) {
+        let text = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = text.isEmpty ? "update status is unavailable" : text
+        return (message, needsPermission(message))
+    }
+
+    private static func needsPermission(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("permission") || lower.contains("writes_not_permitted")
+            || lower.contains("sudo") || lower.contains("elevat")
+    }
+
+    func checkForUpdates() {
+        guard !busy else { return }
+        update.progress = "Checking for updates…"
+        update.lastError = nil
+        Task {
+            let result = await MyceliumCLI.run([
+                "update", "status", "--channel", LaneProfile.current.updateChannel, "--json",
+            ])
+            applyUpdateStatus(result)
+        }
+    }
+
+    func installUpdate() {
+        guard update.canInstall, !busy else { return }
+        let channel = LaneProfile.current.updateChannel
+        let version = update.availableVersion
+        busy = true
+        update.progress = "Downloading \(version)…"
+        update.lastError = nil
+        update.needsPermission = false
+        Task {
+            var fetch = ["update", "fetch", "--channel", channel, "--write"]
+            if !LaneProfile.current.updateFeed.isEmpty {
+                fetch += ["--source", LaneProfile.current.updateFeed]
+            }
+            let fetched = await MyceliumCLI.run(fetch, timeout: 120)
+            if !fetched.ok {
+                finishUpdateFailure(fetched, action: "download")
+                return
+            }
+            update.progress = "Verifying and activating \(version)…"
+            let applied = await MyceliumCLI.run(
+                ["update", "apply", "--channel", channel, "--write"], timeout: 120
+            )
+            if !applied.ok {
+                finishUpdateFailure(applied, action: "activation")
+                return
+            }
+            update.progress = "Update active. Quit and reopen the tray to use the new build."
+            busy = false
+            refresh()
+        }
+    }
+
+    private func finishUpdateFailure(_ result: CommandResult, action: String) {
+        busy = false
+        let text = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        update.progress = ""
+        update.lastError = text.isEmpty ? "update \(action) failed" : text
+        update.needsPermission = Self.needsPermission(text)
+    }
+
+    static func versionIsOlder(_ candidate: String, than installed: String) -> Bool {
+        guard installed != "—", candidate != "—", candidate != installed else { return false }
+        let left = versionParts(candidate)
+        let right = versionParts(installed)
+        let count = max(left.count, right.count)
+        for index in 0..<count {
+            let a = index < left.count ? left[index] : 0
+            let b = index < right.count ? right[index] : 0
+            if a != b { return a < b }
+        }
+        return candidate.contains("-") && !installed.contains("-")
+    }
+
+    private static func versionParts(_ value: String) -> [Int] {
+        let core = value.split(separator: "-", maxSplits: 1).first.map(String.init) ?? value
+        return core.split(separator: ".").map { part in
+            Int(part.prefix(while: { $0.isNumber })) ?? 0
         }
     }
 
