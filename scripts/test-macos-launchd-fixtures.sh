@@ -50,6 +50,7 @@ MYCELIUM_INSTALL_LIB=1
 export MYCELIUM_INSTALL_LIB
 # shellcheck disable=SC1091
 source "$ROOT/install.sh"
+REPO_ROOT=$ROOT
 
 HOME="$WORK/home"
 LOCAL_BIN="$HOME/.local/bin"
@@ -85,6 +86,13 @@ grep -q '<key>MYCELIUM_CHANNEL</key><string>canary</string>' "$canary_plist" || 
 grep -q '<string>'"$MYCELIUM_HOME"'</string>' "$canary_plist" || fail "canary home env missing"
 [ "$(sha256sum "$stable_plist" | awk '{print $1}')" = "$stable_sum" ] || fail "canary install altered the stable tray"
 ok "canary tray is isolated by label, app path, home and channel"
+
+uninstall_out=$(HOME="$HOME" "$REPO_ROOT/uninstall.sh" --channel canary --dry-run --yes --purge 2>&1)
+printf '%s\n' "$uninstall_out" | grep -q 'dev.fpl.mycelium-canary-menubar' \
+    || fail "canary uninstall plan does not remove the canary tray label"
+printf '%s\n' "$uninstall_out" | grep -q 'Mycelium Canary.app' \
+    || fail "canary uninstall plan does not remove the canary tray app"
+ok "canary uninstall recognises the isolated tray label and app"
 
 printf '#!/bin/sh\nexit 0\n' >"$WORK/bin-src/loam"
 chmod 755 "$WORK/bin-src/loam"
