@@ -99,6 +99,8 @@ STATUS_PATH=
 APP_BUNDLE=
 APP_URL=
 MENUBAR_APP=
+LOAM=ask
+LOAM_BIN=${MYCELIUM_LOAM_BIN:-}
 SOIL_RUNTIME=
 SOIL_SOURCE=
 SPORES_SOURCE=
@@ -155,6 +157,7 @@ Components:
   --soil / --no-soil     Soil CLI/runtime and fungOS.app (default yes; no in a
                          release install, where it would need a compiler)
   --bob / --no-bob       fpl-bob build offload (default yes; no in a release install)
+  --loam / --no-loam     Loam Spore runtime CLI (default yes when a loam binary is available)
   --operator / --no-operator
                          frontdoor, skills, completions, update policy (default yes)
   --geode / --no-geode   optional geode credential broker (default no)
@@ -189,6 +192,7 @@ Component inputs:
   --app PATH             fungOS.app bundle to install
   --app-url URL          .zip containing fungOS.app
   --menubar-app PATH     Mycelium.app menu bar bundle (apps/macos/MyceliumMenuBar/build.sh)
+  --loam-bin PATH        prebuilt loam binary (or set MYCELIUM_LOAM_BIN)
   --soil-runtime DIR     soil-home/soil-store/soil-spore/files-serve binaries
   --spores-src DIR       Spores checkout (contains spores/)
   --terminal-host PATH   prebuilt terminal-host binary (built from the Soil checkout if omitted)
@@ -936,6 +940,47 @@ install_launch_agent() {
     fi
 }
 
+install_launch_agent_gui() {
+    label=$1
+    program=$2
+    log_path=$3
+    home=$4
+    channel=$5
+    shift 5
+    plist="$HOME/Library/LaunchAgents/$label.plist"
+    if [ "$DRY_RUN" = 1 ]; then note "would write $plist"; return 0; fi
+    mkdir -p "$HOME/Library/LaunchAgents" "$(dirname "$log_path")"
+    {
+        printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+        printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+        printf '%s\n' '<plist version="1.0"><dict>'
+        printf '<key>Label</key><string>%s</string>\n' "$(xml_escape "$label")"
+        printf '%s\n' '<key>ProgramArguments</key><array>'
+        printf '<string>%s</string>\n' "$(xml_escape "$program")"
+        for arg in "$@"; do printf '<string>%s</string>\n' "$(xml_escape "$arg")"; done
+        printf '%s\n' '</array>'
+        # GUI work stays in the logged-in user's session. KeepAlive is false so
+        # Quit stays quit; launchd still starts it once per login.
+        printf '%s\n' '<key>RunAtLoad</key><true/><key>KeepAlive</key><false/>'
+        printf '%s\n' '<key>ProcessType</key><string>Interactive</string>'
+        printf '%s\n' '<key>LimitLoadToSessionType</key><string>Aqua</string>'
+        printf '<key>ThrottleInterval</key><integer>10</integer>\n'
+        printf '%s\n' '<key>EnvironmentVariables</key><dict>'
+        printf '<key>MYCELIUM_HOME</key><string>%s</string>\n' "$(xml_escape "$home")"
+        printf '<key>MYCELIUM_CHANNEL</key><string>%s</string>\n' "$(xml_escape "$channel")"
+        printf '%s\n' '<key>MYCELIUM_NO_AUTOSTART</key><string>1</string>'
+        printf '%s\n' '</dict>'
+        printf '<key>StandardOutPath</key><string>%s</string>\n' "$(xml_escape "$log_path")"
+        printf '<key>StandardErrorPath</key><string>%s</string>\n' "$(xml_escape "$log_path")"
+        printf '%s\n' '</dict></plist>'
+    } >"$plist"
+    launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+    if [ "$START" = 1 ]; then
+        launchctl bootstrap "gui/$(id -u)" "$plist" || warn "could not start $label"
+    fi
+    note "installed $plist"
+}
+
 write_root_file() {
     dest=$1
     mode=$2
@@ -1465,6 +1510,66 @@ install_terminal_host() {
     note "installed terminal-host"
 }
 
+install_macos_tray() {
+    [ "$(uname -s)" = Darwin ] || return 0
+    if [ "$CHANNEL" = canary ]; then
+        label=dev.fpl.mycelium-canary-menubar
+        app_name="Mycelium Canary.app"
+        log_path=$HOME/Library/Logs/Mycelium/canary-menubar.log
+        candidates=("$ROOT/dist/macos/lanes/Mycelium Canary.app" "$HOME/Applications/Mycelium Canary.app")
+    else
+        label=dev.fpl.mycelium-menubar
+        app_name="Mycelium.app"
+        log_path=$HOME/Library/Logs/Mycelium/menubar.log
+        candidates=("$ROOT/dist/macos/Mycelium.app" "$HOME/Applications/Mycelium.app")
+    fi
+    app_src=$MENUBAR_APP
+    if [ -z "$app_src" ] || [ ! -d "$app_src/Contents" ]; then
+        for candidate in "${candidates[@]}"; do
+            if [ -d "$candidate/Contents" ]; then app_src=$candidate; break; fi
+        done
+    fi
+    if [ -z "$app_src" ] || [ ! -d "$app_src/Contents" ]; then
+        warn "no tray bundle for the $CHANNEL channel; pass --menubar-app or build dist/macos/$app_name"
+        return 0
+    fi
+    app_dest=$HOME/Applications/$app_name
+    if [ "$DRY_RUN" = 1 ]; then
+        note "would install $app_dest and $label LaunchAgent (channel $CHANNEL)"
+        return 0
+    fi
+    mkdir_p "$HOME/Applications"
+    if [ "$app_src" != "$app_dest" ]; then
+        if [ -e "$app_dest" ]; then mv "$app_dest" "$app_dest.pre-$TS"; fi
+        cp -R "$app_src" "$app_dest"
+    fi
+    chmod 755 "$app_dest/Contents/MacOS/Mycelium" 2>/dev/null || true
+    xattr -dr com.apple.quarantine "$app_dest" 2>/dev/null || true
+    install_launch_agent_gui "$label" "$app_dest/Contents/MacOS/Mycelium" \
+        "$log_path" "$MYCELIUM_HOME" "$CHANNEL"
+    note "installed $app_dest ($CHANNEL tray)"
+}
+
+install_loam() {
+    if [ "$DRY_RUN" = 1 ]; then
+        note "would install the Loam CLI when a prebuilt loam binary is available"
+        return 0
+    fi
+    src=
+    for candidate in "$LOAM_BIN" "$BIN_SRC/loam"; do
+        [ -n "$candidate" ] || continue
+        if [ -x "$candidate" ]; then src=$candidate; break; fi
+    done
+    if [ -n "$src" ]; then
+        install_atomic "$src" "$LOCAL_BIN/loam"
+        note "installed $LOCAL_BIN/loam"
+    elif [ -x "$LOCAL_BIN/loam" ]; then
+        note "Loam already installed at $LOCAL_BIN/loam"
+    else
+        warn "no Loam binary in the release or --loam-bin; Loam stays unavailable"
+    fi
+}
+
 install_soil() {
     if [ "$DRY_RUN" = 1 ]; then
         install_soil_spores
@@ -1533,47 +1638,8 @@ install_soil() {
             warn "fungOS.app not found; pass --app PATH or --app-url URL"
         fi
 
-        # The menu bar app is a separate bundle: it is per-user, needs no
-        # root, and is the status/toggle surface that opens the web UI for
-        # everything deeper.
-        menubar_src=$MENUBAR_APP
-        if [ -z "$menubar_src" ] || [ ! -d "$menubar_src/Contents" ]; then
-            for candidate in "$ROOT/dist/macos/Mycelium.app" "$HOME/Applications/Mycelium.app"; do
-                if [ -d "$candidate/Contents" ]; then menubar_src=$candidate; break; fi
-            done
-        fi
-        if [ -n "$menubar_src" ] && [ -d "$menubar_src/Contents" ]; then
-            menubar_dest=$HOME/Applications/Mycelium.app
-            mkdir_p "$HOME/Applications"
-            if [ "$menubar_src" != "$menubar_dest" ]; then
-                if [ -e "$menubar_dest" ]; then
-                    mv "$menubar_dest" "$menubar_dest.pre-$TS"
-                fi
-                cp -R "$menubar_src" "$menubar_dest"
-            fi
-            chmod 755 "$menubar_dest/Contents/MacOS/Mycelium" 2>/dev/null || true
-            xattr -dr com.apple.quarantine "$menubar_dest" 2>/dev/null || true
-            menubar_plist=$HOME/Library/LaunchAgents/dev.fpl.mycelium-menubar.plist
-            if [ "$DRY_RUN" = 1 ]; then
-                note "would write $menubar_plist"
-            else
-                mkdir -p "$HOME/Library/LaunchAgents"
-                cat >"$menubar_plist" <<MENUBAR
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-    <key>Label</key><string>dev.fpl.mycelium-menubar</string>
-    <key>ProgramArguments</key><array><string>$menubar_dest/Contents/MacOS/Mycelium</string></array>
-    <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><false/>
-    <key>ProcessType</key><string>Interactive</string>
-</dict></plist>
-MENUBAR
-                launchctl bootout "gui/$(id -u)/dev.fpl.mycelium-menubar" >/dev/null 2>&1 || true
-                launchctl bootstrap "gui/$(id -u)" "$menubar_plist" >/dev/null 2>&1 || true
-            fi
-            note "installed $menubar_dest (menu bar)"
-        fi
+        # The tray is a separate channel-aware component. install_soil() must
+        # not write a GUI LaunchAgent or decide the channel's app identity.
     elif [ -n "$APP_BUNDLE" ] || [ -n "$APP_URL" ]; then
         note "fungOS.app is a macOS bundle; skipping it on $(uname -s)"
     fi
@@ -2024,6 +2090,8 @@ parse_args() {
             --no-soil) SOIL=no; declared SOIL; shift ;;
             --bob) BOB=yes; declared BOB; shift ;;
             --no-bob) BOB=no; declared BOB; shift ;;
+            --loam) LOAM=yes; declared LOAM; shift ;;
+            --no-loam) LOAM=no; declared LOAM; shift ;;
             --operator) OPERATOR=yes; declared OPERATOR; shift ;;
             --no-operator) OPERATOR=no; declared OPERATOR; shift ;;
             --geode) GEODE=yes; declared GEODE; shift ;;
@@ -2055,6 +2123,7 @@ parse_args() {
             --app) [ $# -ge 2 ] || die "--app needs a bundle path"; APP_BUNDLE=$2; shift 2 ;;
             --app-url) [ $# -ge 2 ] || die "--app-url needs a URL"; APP_URL=$2; shift 2 ;;
             --menubar-app) [ $# -ge 2 ] || die "--menubar-app needs a bundle path"; MENUBAR_APP=$2; shift 2 ;;
+            --loam-bin) [ $# -ge 2 ] || die "--loam-bin needs a path"; LOAM_BIN=$2; shift 2 ;;
             --soil-runtime) [ $# -ge 2 ] || die "--soil-runtime needs a directory"; SOIL_RUNTIME=$2; shift 2 ;;
             --spores-src) [ $# -ge 2 ] || die "--spores-src needs a directory"; SPORES_SOURCE=$2; shift 2 ;;
             --terminal-host) [ $# -ge 2 ] || die "--terminal-host needs a path"; TERMINAL_HOST_BIN=$2; shift 2 ;;
@@ -2280,6 +2349,7 @@ main() {
     choose VFS "$LOCAL_COMPONENT_DEFAULT" "Install the content VFS (fungos-vfs + FUSE/LaunchAgent)?"
     choose SOIL "$LOCAL_COMPONENT_DEFAULT" "Install Soil and fungOS.app?"
     choose BOB "$LOCAL_COMPONENT_DEFAULT" "Install build offload (fpl-bob + sccache)?"
+    choose LOAM yes "Install the Loam Spore runtime CLI?"
     choose OPERATOR yes "Configure the operator surface (skills, completions, update policy)?"
     choose FRONTDOOR yes "Install the loopback frontdoor and its ingress services?"
     if [ "$FRONTDOOR" = yes ]; then
@@ -2308,6 +2378,8 @@ main() {
         install_mycelium
         install_canary_launcher
         run_component canary install_canary_service
+        if [ "$LOAM" = yes ]; then run_component loam install_loam; fi
+        run_component tray install_macos_tray
         say "Canary install complete"
         note "run it as: mycelium-canary doctor"
         return 0
@@ -2326,6 +2398,8 @@ main() {
     if [ "$VFS" = yes ]; then run_component vfs install_vfs; fi
     if [ "$SOIL" = yes ]; then run_component soil install_soil; fi
     if [ "$BOB" = yes ]; then run_component bob install_bob; fi
+    if [ "$LOAM" = yes ]; then run_component loam install_loam; fi
+    run_component tray install_macos_tray
     final_check
 }
 

@@ -75,6 +75,8 @@ if they must start before a login session exists.
 | Soil (default for a source build) | Builds the `soil` CLI, creates the fungOS data directories, installs `fungOS.app` on macOS when a bundle is supplied or present, and installs `soil-home`/`soil-store` as LaunchAgents or systemd user units when the runtime binaries are available. Off in a release install until the release carries these binaries. |
 | Geode (opt-in) | Installs the `geoded` broker and a user service with a private store under `~/.geode`. Re-run with `--geode` to upgrade it; omitting the flag leaves an existing service alone. |
 | Build offload (default) | Builds `fpl-bob`, writes the sccache client configuration, and records the optional sccache-dist scheduler and remote build hosts. |
+| Tray (macOS default) | Installs a per-user tray bundle and a session-scoped LaunchAgent (`LimitLoadToSessionType=Aqua`, no `KeepAlive`) with a stable or canary label, app path, log and `MYCELIUM_HOME`. It never starts a root daemon. |
+| Loam (default when available) | Installs the `loam` Spore runtime CLI from the release, `--loam-bin`, or an existing user install. No compiler is needed. |
 
 `home.myc` is the built-in Mycelium dashboard ([dashboard.md](dashboard.md)), not
 the retired soil-home launcher; the installer stops any old `dev.fungos.soil-home`
@@ -280,16 +282,17 @@ mycelium-canary daemon status
 | State | `~/.mycelium` | `~/.mycelium-canary` |
 | Binaries | `~/.local/bin` | `~/.local/canary/bin`, plus `~/.local/bin/mycelium-canary` |
 | Service label | `dev.fpl.mycelium` | `dev.fpl.mycelium-canary` |
-| Installs | overlay, DNS, frontdoor, operator, geode | daemon and CLI only |
+| Installs | overlay, DNS, frontdoor, operator, geode, tray, Loam | daemon, CLI, isolated tray and Loam |
 
 The split is not cosmetic. The system-wide pieces are single-owner by nature:
 the DNS resolver owns `127.0.0.1:53` and `/etc/resolver/myc`, the ingress owns
 `127.0.0.1:443` and `:80`, and the tunnel needs root. A canary install leaves
 all of them to stable, so switching channels can never take the machine's name
 resolution or its ingress away from the install that people depend on. Canary
-is for iterating on the daemon, the CLI and the protocol; a canary frontdoor or
-tunnel is a follow-up that needs the service labels in the CLI itself to become
-channel-aware.
+is for iterating on the daemon, the CLI and the protocol. The canary tray uses its
+own `dev.fpl.mycelium-canary-menubar` LaunchAgent, `Mycelium Canary.app`, log and
+`MYCELIUM_HOME`; a canary frontdoor or tunnel is a follow-up that needs the
+service labels in the CLI itself to become channel-aware.
 
 Canary installs are updated by running the installer again. Automatic updates
 stay off for canary: the updater agent carries no `MYCELIUM_HOME`, so an enabled
