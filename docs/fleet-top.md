@@ -80,3 +80,14 @@ mycelium: fleet exec is destructive; pass --yes in non-interactive use
 
 The rest of the read path (`status`, `top`, `peers`) is safe and needs no
 confirmation.
+
+## Headroom and scratch leases
+
+The same `HostHealth` document should carry a derived `headroom` verdict per
+mount (`ok` / `watch` / `critical`), and `tmpfs` mounts should be labelled
+memory-backed so a full `/tmp` reads as memory pressure, not disk pressure.
+Large scratch directories may declare an advisory lease; expiry makes them a
+reclaim *candidate*, never an automatic delete. See
+[resource-pressure.md](resource-pressure.md) for the Pulse check, the lease
+format, and the reclaim runbook. It reuses the existing Pulse scheduler and this
+health surface — no second daemon.
