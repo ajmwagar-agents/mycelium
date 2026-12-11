@@ -42,6 +42,10 @@ pub enum Failure {
     ReplicaUnavailable,
     IndependentReplicaMissing,
     WatermarkBehind { local: u64, acknowledged: u64 },
+    ForeignScope,
+    StaleEvidence,
+    MissingEvidence,
+    RecordsMismatch,
     LeaseWithdrawUnavailable,
     UnsafeShutdown,
     Timeout,
@@ -89,6 +93,45 @@ pub struct ShutdownEvidence {
     pub protected_data_unsafe: bool,
 }
 
+/// One VFS replica receipt, scoped to the drain claim. The fields mirror the
+/// VFS owner's `ReplicaReceipt` (content, destination, host, storage domain,
+/// size, verification time) plus the drain scope and a receipt digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedReplicaReceipt {
+    pub scope: String,
+    pub content_id: String,
+    pub destination: String,
+    pub host: String,
+    pub storage_domain: String,
+    pub size: u64,
+    pub verified_at_ms: u64,
+    pub receipt: Digest,
+}
+
+/// Records evidence for the same scope. The checkpoint is the Records owner's
+/// checkpoint digest, not a VFS snapshot digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedRecordsEvidence {
+    pub scope: String,
+    pub book: String,
+    pub outbox_empty: bool,
+    pub watermark: Option<u64>,
+    pub checkpoint: Digest,
+    pub observed_at_ms: u64,
+}
+
+/// Combined evidence for a drain. VFS retirement readiness must be true and
+/// no present content may lack an independent verified receipt. At least two
+/// independent replica domains are required.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedDrainEvidence {
+    pub scope: String,
+    pub records: ScopedRecordsEvidence,
+    pub vfs_can_retire: bool,
+    pub unprotected_present: Vec<String>,
+    pub replicas: Vec<ScopedReplicaReceipt>,
+}
+
 /// A planned drain for one placement claim. The identity is copied from the
 /// placement contract so a drain cannot accidentally target a newer epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +176,11 @@ impl Drain {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// The scope string a VFS/Records evidence producer must bind to.
+    pub fn scope(&self) -> String {
+        format!("placement/{}/{}/{}", self.resource, self.owner, self.epoch)
     }
 
     fn fail(&mut self, failure: Failure) -> Failure {
@@ -200,6 +248,83 @@ impl Drain {
         };
         self.records_watermark = Some(watermark);
         self.phase = Phase::Flushed;
+        Ok(())
+    }
+
+    /// Gate 4 variant for owner-produced VFS/Records evidence. It binds the
+    /// VFS retirement readiness and scoped replica receipts to the Records
+    /// checkpoint/watermark, rather than accepting caller-invented watermark
+    /// fields. Freshness, scope, independent storage domains, unique receipt
+    /// digests and absence of unprotected present content are all mandatory.
+    pub fn verify_scoped_evidence(
+        &mut self,
+        now: u64,
+        evidence: &ScopedDrainEvidence,
+        max_age_ms: u64,
+    ) -> Result<(), Failure> {
+        self.guard(now, Phase::Flushed)?;
+        let expected = self.scope();
+        if evidence.scope != expected
+            || evidence.records.scope != expected
+            || evidence.records.book.is_empty()
+        {
+            return Err(self.fail(Failure::ForeignScope));
+        }
+        let Some(local) = self.records_watermark else {
+            return Err(self.fail(Failure::WatermarkUnavailable));
+        };
+        let Some(records_watermark) = evidence.records.watermark else {
+            return Err(self.fail(Failure::WatermarkUnavailable));
+        };
+        if records_watermark < local {
+            return Err(self.fail(Failure::WatermarkBehind {
+                local,
+                acknowledged: records_watermark,
+            }));
+        }
+        if !evidence.records.outbox_empty
+            || evidence.records.checkpoint == [0; 32]
+            || evidence.records.observed_at_ms > now
+            || now.saturating_sub(evidence.records.observed_at_ms) > max_age_ms
+        {
+            return Err(self.fail(if !evidence.records.outbox_empty {
+                Failure::OutboxNotEmpty
+            } else if evidence.records.checkpoint == [0; 32] {
+                Failure::WatermarkUnavailable
+            } else {
+                Failure::StaleEvidence
+            }));
+        }
+        if !evidence.vfs_can_retire || !evidence.unprotected_present.is_empty() {
+            return Err(self.fail(Failure::MissingEvidence));
+        }
+        let mut domains = BTreeSet::new();
+        let mut receipts = BTreeSet::new();
+        for replica in &evidence.replicas {
+            if replica.scope != expected
+                || replica.content_id.is_empty()
+                || replica.destination.is_empty()
+                || replica.host.is_empty()
+                || replica.storage_domain.is_empty()
+                || replica.size == 0
+                || replica.receipt == [0; 32]
+            {
+                return Err(self.fail(Failure::MissingEvidence));
+            }
+            if replica.verified_at_ms > now
+                || now.saturating_sub(replica.verified_at_ms) > max_age_ms
+            {
+                return Err(self.fail(Failure::StaleEvidence));
+            }
+            if !receipts.insert(replica.receipt) {
+                return Err(self.fail(Failure::ReplicaUnavailable));
+            }
+            domains.insert(replica.storage_domain.clone());
+        }
+        if domains.len() < MIN_INDEPENDENT_REPLICAS {
+            return Err(self.fail(Failure::IndependentReplicaMissing));
+        }
+        self.phase = Phase::Verified;
         Ok(())
     }
 
@@ -530,6 +655,91 @@ mod tests {
         assert!(store
             .check_at("worker/one", "avery@fpl.dev", 1, 15)
             .is_err());
+    }
+
+    fn scoped(scope: &str, domain: &str, receipt: u8, verified_at_ms: u64) -> ScopedDrainEvidence {
+        ScopedDrainEvidence {
+            scope: scope.into(),
+            records: ScopedRecordsEvidence {
+                scope: scope.into(),
+                book: "fpl/avery/marbles".into(),
+                outbox_empty: true,
+                watermark: Some(41),
+                checkpoint: [9; 32],
+                observed_at_ms: verified_at_ms,
+            },
+            vfs_can_retire: true,
+            unprotected_present: Vec::new(),
+            replicas: vec![
+                ScopedReplicaReceipt {
+                    scope: scope.into(),
+                    content_id: "blake3:one".into(),
+                    destination: format!("{domain}-disk"),
+                    host: format!("{domain}-host"),
+                    storage_domain: domain.into(),
+                    size: 10,
+                    verified_at_ms,
+                    receipt: [receipt; 32],
+                },
+                ScopedReplicaReceipt {
+                    scope: scope.into(),
+                    content_id: "blake3:one".into(),
+                    destination: format!("{domain}-disk2"),
+                    host: format!("{domain}-host2"),
+                    storage_domain: domain.into(),
+                    size: 10,
+                    verified_at_ms,
+                    receipt: [receipt.wrapping_add(1); 32],
+                },
+            ],
+        }
+    }
+
+    fn to_flushed() -> Drain {
+        let mut drain = Drain::new(&claim(1), 100);
+        drain.stop_admissions(10, true).unwrap();
+        drain.preserve_checkpoint(11, &checkpoint()).unwrap();
+        drain.flush(12, &flush()).unwrap();
+        drain
+    }
+
+    #[test]
+    fn scoped_vfs_and_records_evidence_binds_and_verifies() {
+        let mut drain = to_flushed();
+        let scope = drain.scope();
+        let mut evidence = scoped(&scope, "disk-a", 20, 13);
+        evidence.replicas[1].storage_domain = "disk-b".into();
+        evidence.replicas[1].host = "disk-b-host".into();
+        drain.verify_scoped_evidence(14, &evidence, 60).unwrap();
+        assert_eq!(drain.phase(), &Phase::Verified);
+    }
+
+    #[test]
+    fn scoped_missing_foreign_or_stale_receipts_fail_closed() {
+        let mut missing = to_flushed();
+        let scope = missing.scope();
+        let mut evidence = scoped(&scope, "disk-a", 20, 13);
+        evidence.replicas.pop();
+        assert_eq!(
+            missing.verify_scoped_evidence(14, &evidence, 60),
+            Err(Failure::IndependentReplicaMissing)
+        );
+
+        let mut foreign = to_flushed();
+        let mut evidence = scoped("placement/other", "disk-a", 20, 13);
+        evidence.replicas[1].storage_domain = "disk-b".into();
+        assert_eq!(
+            foreign.verify_scoped_evidence(14, &evidence, 60),
+            Err(Failure::ForeignScope)
+        );
+
+        let mut stale = to_flushed();
+        let mut evidence = scoped(&stale.scope(), "disk-a", 20, 1);
+        evidence.replicas[1].storage_domain = "disk-b".into();
+        assert_eq!(
+            stale.verify_scoped_evidence(14, &evidence, 5),
+            Err(Failure::StaleEvidence)
+        );
     }
 
     #[test]
