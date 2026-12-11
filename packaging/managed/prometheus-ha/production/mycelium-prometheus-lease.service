@@ -1,0 +1,12 @@
+[Unit]
+Description=Publish the production Prometheus service lease
+After=docker.service network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mycelium-lease publish --node-id @NODE_ID@ --kind prometheus --endpoint https://prom.fpl.dev --capability prometheus.query --capability prometheus.ui --healthz /-/healthy --readyz /-/ready --attribute frontdoor=https://prom.fpl.dev --attribute auth=vouch --attribute acl=mcp:read --attribute retention=15d --attribute storage_size_cap=30GB --ttl 240 --every 80
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

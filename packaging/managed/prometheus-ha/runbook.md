@@ -108,3 +108,10 @@ The service, generated config and discovered targets are removed. The TSDB under
 - No logs or tracing. Those are ordered successors on the observability epic.
 - No new scheduler or parallel registry: discovery is the existing service
   lease catalogue, and alerting stays on Unibus/Pulse.
+
+## Production `prom.fpl.dev`
+
+This recipe's default listener is loopback and is a preview. Existing production
+at `prom.fpl.dev` is adopted in place, with persistent data preserved; see
+`production/README.md` for the exact Palisade ACL, backend bind, retention,
+lease renewal unit and rollback. Do not repoint `prom.fpl.dev` at the preview.
