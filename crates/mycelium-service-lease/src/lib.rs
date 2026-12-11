@@ -15,6 +15,7 @@ use fpl_resource_observation::{
     Confidence, Provenance, Service, ServiceCatalog, ServiceId, ServiceObservation, SCHEMA_VERSION,
 };
 
+pub mod drain;
 pub mod placement;
 
 /// The provider string the daemon trusts for an application-owned lease. A
