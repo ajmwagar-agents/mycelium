@@ -1,0 +1,29 @@
+{
+  "id": "prometheus-ha",
+  "title": "Prometheus for Soil metrics",
+  "version": "0.1.0",
+  "channel": "stable",
+  "summary": "Upstream Prometheus with a persistent local TSDB, service-lease discovery and a loopback-only query API.",
+  "platforms": [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin"
+  ],
+  "requires": {
+    "root": false,
+    "network": true,
+    "credentials": [],
+    "commands": ["curl", "tar", "sh"]
+  },
+  "provides": ["metrics.prometheus", "metrics.query-api", "metrics.local-tsdb"],
+  "steps": {
+    "check": "check.sh",
+    "install": "install.sh",
+    "verify": "verify.sh",
+    "uninstall": "uninstall.sh"
+  },
+  "docs": { "runbook": "runbook.md" },
+  "signer": "",
+  "signature": ""
+}
