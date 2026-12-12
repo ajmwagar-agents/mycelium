@@ -1,0 +1,133 @@
+{
+  "boundaries": {
+    "inlet": {
+      "kind": "velocity-inlet",
+      "source": "design intent (not a computed value)",
+      "velocity_m_s": 1.0
+    },
+    "outlet": {
+      "gauge_pa": 0.0,
+      "kind": "pressure-outlet",
+      "source": "design intent (not a computed value)"
+    },
+    "wall": {
+      "kind": "no-slip",
+      "thermal": "coupled \u2014 requires a solve"
+    }
+  },
+  "goals": [
+    {
+      "basis": "mass-flow-weighted total pressure, inlet \u2192 outlet",
+      "convergence": {
+        "mass_imbalance": 1e-06,
+        "max_iterations": 500,
+        "scaled_residual": 0.0001
+      },
+      "id": "pressure_drop",
+      "quantity": "total_pressure_drop",
+      "target": null,
+      "unit": "Pa",
+      "value": null,
+      "value_source": "placeholder: no OpenFOAM binary and no black_book internal-flow screen"
+    },
+    {
+      "basis": "integral of normal velocity over the inlet patch",
+      "convergence": {
+        "mass_imbalance": 1e-06,
+        "max_iterations": 500
+      },
+      "id": "flow_rate",
+      "quantity": "volumetric_flow",
+      "target": null,
+      "unit": "m3/s",
+      "value": null,
+      "value_source": "placeholder: no solver run"
+    },
+    {
+      "basis": "external wall at 80 \u00b0C, still air at 25 \u00b0C",
+      "convergence": {
+        "energy_residual": 1e-06
+      },
+      "id": "wall_heat_rejection",
+      "quantity": "heat_flow",
+      "target": null,
+      "unit": "W",
+      "value": 0.8323042085477769,
+      "value_source": "black_book::thermal::surface_loss (analytic screen, not CFD)"
+    },
+    {
+      "basis": "steady coupled conjugate heat transfer \u2014 not solved in this slice",
+      "convergence": {
+        "energy_residual": 1e-06,
+        "max_iterations": 500
+      },
+      "id": "wall_temperature",
+      "quantity": "temperature",
+      "target": 80.0,
+      "target_source": "design limit (a specification, not a result)",
+      "unit": "C",
+      "value": null,
+      "value_source": "placeholder: requires a coupled solve; black_book reports heat at a fixed wall temperature only"
+    }
+  ],
+  "part": {
+    "class": "pipe bend (swept circular tube)",
+    "dimensions_mm": {
+      "bore_radius": 4.0,
+      "bow": 4.0,
+      "height": 32.0,
+      "lean": 18.0
+    },
+    "patch_names": [
+      "inlet",
+      "outlet",
+      "wall"
+    ]
+  },
+  "patches": [
+    {
+      "area_mm2": 50.05902881287387,
+      "centroid_mm": [
+        -7.67576317481505e-17,
+        2.661393281380568e-17,
+        -5.970808103930624e-17
+      ],
+      "name": "inlet",
+      "role": "inlet",
+      "triangles": 38
+    },
+    {
+      "area_mm2": 50.05902881287388,
+      "centroid_mm": [
+        17.999999999999993,
+        -2.572680172001215e-16,
+        32.0
+      ],
+      "name": "outlet",
+      "role": "outlet",
+      "triangles": 38
+    },
+    {
+      "area_mm2": 944.0248826053983,
+      "centroid_mm": [
+        11.181691421642286,
+        4.1867476594021675e-17,
+        14.867463573427678
+      ],
+      "name": "wall",
+      "role": "wall",
+      "triangles": 3840
+    }
+  ],
+  "schema": "transmog.cfd.goals.v1",
+  "solver": {
+    "name": null,
+    "openfoam_bins": {
+      "blockMesh": null,
+      "foamRun": null,
+      "simpleFoam": null,
+      "snappyHexMesh": null
+    },
+    "ran": false
+  }
+}

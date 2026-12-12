@@ -1,0 +1,175 @@
+{
+  "coarse": {
+    "aabb_size_mm": [
+      24.40409988559478,
+      8.0,
+      35.00753849495913
+    ],
+    "boundary_edges": 0,
+    "content_hash": "acd1ddd464937b9f",
+    "degenerate_triangles": 0,
+    "edge_mm": {
+      "max": 8.0,
+      "mean": 3.3027529633095973,
+      "min": 2.367739668360724
+    },
+    "invalid_count": 0,
+    "max_aspect_ratio": 6.155367074350505,
+    "nonmanifold_edges": 0,
+    "patches": [
+      {
+        "area_mm2": 47.022820183397855,
+        "centroid_mm": [
+          -1.7943830153620285e-16,
+          -5.666472680090616e-17,
+          1.0388533246832796e-16
+        ],
+        "name": "inlet",
+        "triangles": 8
+      },
+      {
+        "area_mm2": 47.022820183397855,
+        "centroid_mm": [
+          18.0,
+          1.1332945360181232e-16,
+          32.00000000000001
+        ],
+        "name": "outlet",
+        "triangles": 8
+      },
+      {
+        "area_mm2": 929.1708970895608,
+        "centroid_mm": [
+          11.159588815608284,
+          -1.3097505254254744e-14,
+          14.876646615000825
+        ],
+        "name": "wall",
+        "triangles": 240
+      }
+    ],
+    "resolution": {
+      "rings": 12,
+      "segments": 10
+    },
+    "surface_area_mm2": 1023.2165374563564,
+    "triangle_area_mm2": {
+      "max": 9.404564036679574,
+      "min": 1.7961119063183417
+    },
+    "triangles": 256,
+    "vertices": 130,
+    "volume_mm3": 1766.953223860655,
+    "watertight": true
+  },
+  "fine": {
+    "aabb_size_mm": [
+      24.733669109951517,
+      8.0,
+      35.16231311539193
+    ],
+    "boundary_edges": 0,
+    "boundary_faces": 76,
+    "content_hash": "c0edf0db1bd285a0",
+    "degenerate_triangles": 0,
+    "edge_mm": {
+      "max": 8.0,
+      "mean": 0.8631602701558235,
+      "min": 0.5855483927929933
+    },
+    "invalid_count": 0,
+    "max_aspect_ratio": 25.412409472349534,
+    "nonmanifold_edges": 0,
+    "patches": [
+      {
+        "area_mm2": 50.05902881287387,
+        "centroid_mm": [
+          -7.67576317481505e-17,
+          2.661393281380568e-17,
+          -5.970808103930624e-17
+        ],
+        "name": "inlet",
+        "triangles": 38
+      },
+      {
+        "area_mm2": 50.05902881287388,
+        "centroid_mm": [
+          17.999999999999993,
+          -2.572680172001215e-16,
+          32.0
+        ],
+        "name": "outlet",
+        "triangles": 38
+      },
+      {
+        "area_mm2": 944.0248826053983,
+        "centroid_mm": [
+          11.181691421642286,
+          4.1867476594021675e-17,
+          14.867463573427678
+        ],
+        "name": "wall",
+        "triangles": 3840
+      }
+    ],
+    "resolution": {
+      "rings": 48,
+      "segments": 40
+    },
+    "surface_area_mm2": 1044.1429402311446,
+    "triangle_area_mm2": {
+      "max": 2.5029514406436975,
+      "min": 0.030815485644114446
+    },
+    "triangles": 3916,
+    "vertices": 1960,
+    "volume_mm3": 1882.2006052429454,
+    "watertight": true
+  },
+  "generator": {
+    "coarse": "transmog_fixtures::build::bentpipe construction at 12 rings x 10 segments",
+    "crate": "transmog-notebook-cfd",
+    "fine": "transmog_fixtures::build_mesh(\"bentpipe\") — the real Transmog fixture",
+    "not_a_volume_mesh": true,
+    "note": "The inspected Transmog checkout has no transmog-mesh crate and no OpenFOAM writer. These are surface meshes with named boundary patches, not a polyMesh."
+  },
+  "not_claimed": [
+    "volume/tetrahedral mesh",
+    "OpenFOAM polyMesh or boundary file",
+    "CFD solve, pressure drop, mass flow, drag or lift",
+    "mesh-independence goal delta (no real goal values exist)"
+  ],
+  "part": {
+    "class": "pipe bend (swept circular tube)",
+    "dimensions_mm": {
+      "bore_radius": 4.0,
+      "bow": 4.0,
+      "height": 32.0,
+      "lean": 18.0
+    },
+    "patch_names": [
+      "inlet",
+      "outlet",
+      "wall"
+    ]
+  },
+  "schema": "transmog.cfd.notebook.report.v1",
+  "thermal_screen": {
+    "ambient_c": 25.0,
+    "characteristic_length_m": 0.03516231311539193,
+    "convection_h_80c_w_m2k": 8.930168582568344,
+    "emissivity": 0.9,
+    "geometry_assumption": "one vertical outer wall, end caps treated as flow boundaries and excluded",
+    "heat_rejected_w_at_60c": 0.476307228344779,
+    "heat_rejected_w_at_80c": 0.8323042085477769,
+    "is_cfd_result": false,
+    "radiation_h_80c_w_m2k": 7.099921376515142,
+    "source": "black_book::thermal::surface_loss (Holman simplified laminar natural convection + linearised grey-body radiation)",
+    "wall_area_m2": 0.0009440248826053983
+  },
+  "units": {
+    "area": "mm2",
+    "length": "mm",
+    "volume": "mm3"
+  }
+}

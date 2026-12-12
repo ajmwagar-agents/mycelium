@@ -1,0 +1,22 @@
+[package]
+name = "transmog-notebook-cfd"
+description = "Notebook support: a canonical Transmog bent-pipe mesh, its deterministic quality report, and pixel-independent patch metadata. No solver."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "transmog-cfd-model"
+path = "src/main.rs"
+
+[dependencies]
+transmog-core.workspace = true
+transmog-fixtures.workspace = true
+black_book.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

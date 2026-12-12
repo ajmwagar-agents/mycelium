@@ -1,0 +1,49 @@
+{
+  "generated_at_utc": "2026-12-12T14:15:31.109425+00:00",
+  "goals": {
+    "solver_ran": false,
+    "source": "black_book::thermal::surface_loss for heat only; placeholders otherwise"
+  },
+  "jupyter": {
+    "kernel": "python3",
+    "root": "/home/ajmwagar/swiss-watch/jupyter-preview/root/workbench/transmog-cfd-1212",
+    "soil_kernel_working": false
+  },
+  "mesh": {
+    "content_hash": "c0edf0db1bd285a0",
+    "triangles": 3916,
+    "vertices": 1960,
+    "watertight": true
+  },
+  "not_claimed": [
+    "volume/tetrahedral mesh",
+    "OpenFOAM polyMesh or boundary file",
+    "CFD solve, pressure drop, mass flow, drag or lift",
+    "mesh-independence goal delta (no real goal values exist)"
+  ],
+  "render": {
+    "backend_in_browser": "WebGPU (Chromium 1255, nvidia ampere) verified separately; see browser-evidence.json",
+    "saved_png": "/home/ajmwagar/swiss-watch/jupyter-preview/root/workbench/transmog-cfd-1212/rendered-frame.png",
+    "schema": "soil.mesh3d.scene.v1",
+    "webgpu_shader_fix": "mesh WGSL let->var in the copied mu_trajectory3d.js"
+  },
+  "schema": "transmog.cfd.notebook.provenance.v1",
+  "vfs": {
+    "coarse_obj": {
+      "content_id": "blake3:b5090977f23891803a11a81209566cda31738770bb9caaff8591574d542a7c3e",
+      "ref": "vfs://fpl/artifacts/transmog-cfd-1212/bentpipe-coarse.obj",
+      "sha256": "069331ec5d6659107fbbe32c2cdd6db446e2cf5d50efc4324533d744269db348"
+    },
+    "dir": "vfs://fpl/artifacts/transmog-cfd-1212",
+    "fine_obj": {
+      "content_id": "blake3:b375815d088a3f0c189b8b3fe96d90b1414e90a0ae2436099542ebb1babd97f0",
+      "ref": "vfs://fpl/artifacts/transmog-cfd-1212/bentpipe-fine.obj",
+      "sha256": "cff1f7f3806060024528ab7b256eaefba5a0b96f2cb70431d45532ba762d5c2e"
+    },
+    "report": {
+      "content_id": "blake3:50b19556f6e3c18e4c6026079d975d21cad75a719f936732ed2685c7dfc28bfb",
+      "ref": "vfs://fpl/artifacts/transmog-cfd-1212/mesh-report.json",
+      "sha256": "d053980a9808718d3b00b54c7de6efc09258bc79daef8a12efeff11a4ac8d4b9"
+    }
+  }
+}

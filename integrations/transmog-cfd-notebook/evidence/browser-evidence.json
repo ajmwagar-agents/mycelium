@@ -1,0 +1,75 @@
+{
+  "adapter": {
+    "architecture": "ampere",
+    "backend": "",
+    "class": "hardware",
+    "description": "",
+    "device": "",
+    "isFallbackAdapter": false,
+    "software": false,
+    "vendor": "nvidia"
+  },
+  "backend": "WebGPU",
+  "deviceLost": null,
+  "fallbackReason": null,
+  "highDpi": {
+    "cap": 4096,
+    "cssHeight": 380,
+    "cssWidth": 958,
+    "devicePixelRatio": 2,
+    "framebufferHeight": 760,
+    "framebufferWidth": 1916
+  },
+  "mode": "webgpu",
+  "orbit": {
+    "yaw_after": 0.1200000000000001,
+    "yaw_before": -1,
+    "zoom_after": 1.5120000000000002,
+    "zoom_before": 1.35
+  },
+  "page_errors": [],
+  "probe_validation": null,
+  "scene": {
+    "duration_s": 1,
+    "field": {
+      "approximation": false,
+      "id": "boundary_patch",
+      "label": "boundary patch (0 inlet \u00b7 1 outlet \u00b7 2 wall)",
+      "max": 2,
+      "method": "triangle group from the Transmog OBJ",
+      "min": 0,
+      "source": "",
+      "unit": ""
+    },
+    "fps": 1,
+    "kind": "mesh",
+    "markers": 3,
+    "parameters": {},
+    "points": 3916,
+    "provenance": {
+      "fine_content_id": "blake3:b375815d088a3f0c189b8b3fe96d90b1414e90a0ae2436099542ebb1babd97f0",
+      "mesh_content_hash": "c0edf0db1bd285a0",
+      "patches": [
+        "inlet",
+        "outlet",
+        "wall"
+      ],
+      "schema": "transmog.cfd.notebook.render.v1",
+      "triangles": 3916
+    },
+    "schema": "soil.mesh3d.scene.v1",
+    "selected_marker": "patch-inlet",
+    "trails": 0
+  },
+  "schema": "soil.trajectory3d.gpu_evidence.v1",
+  "screenshot": "/home/ajmwagar/swiss-watch/jupyter-preview/root/workbench/transmog-cfd-1212/rendered-browser.png",
+  "startup_ms": 674.0999999046326,
+  "timing_ms": {
+    "interaction_p50": null,
+    "p50": 43.90000009536743,
+    "p95": 43.90000009536743,
+    "samples": 2,
+    "startup": 674.0999999046326
+  },
+  "webgpu_readback": "/home/ajmwagar/swiss-watch/jupyter-preview/root/workbench/transmog-cfd-1212/rendered-webgpu.png"
+}

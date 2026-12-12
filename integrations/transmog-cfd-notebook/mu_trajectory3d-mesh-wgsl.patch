@@ -1,0 +1,11 @@
+--- /home/ajmwagar/swiss-watch/jupyter-preview/root/workbench/transmog-1212/mu_trajectory3d.js	2026-12-12 05:27:04.842189618 -0800
++++ /home/ajmwagar/swiss-watch/jupyter-preview/root/workbench/transmog-cfd-1212/mu_trajectory3d.js	2026-12-12 06:10:47.709205511 -0800
+@@ -61,7 +61,7 @@
+   return mix(c4,c5,(t-0.8)/0.2);
+ }
+ @fragment fn fs_main(x: VOut) -> @location(0) vec4<f32> {
+-  let t = clamp((x.v-u.range.x)/max(1e-9,u.range.y-u.range.x),0.0,1.0); t = 0.15+0.85*t;
++  var t = clamp((x.v-u.range.x)/max(1e-9,u.range.y-u.range.x),0.0,1.0); t = 0.15+0.85*t;
+   let l = 0.40 + 0.60*abs(dot(normalize(x.n), normalize(u.light.xyz)));
+   return vec4<f32>(ramp(t)*l, 1.0);
+ }
