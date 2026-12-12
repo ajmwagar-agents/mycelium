@@ -44,6 +44,19 @@
       "value_source": "placeholder: no solver run"
     },
     {
+      "basis": "integral of pressure and wall shear over the wall patch (drag/force)",
+      "convergence": {
+        "force_residual": 1e-05,
+        "max_iterations": 500
+      },
+      "id": "wall_force",
+      "quantity": "force",
+      "target": null,
+      "unit": "N",
+      "value": null,
+      "value_source": "placeholder: no solver run"
+    },
+    {
       "basis": "external wall at 80 \u00b0C, still air at 25 \u00b0C",
       "convergence": {
         "energy_residual": 1e-06

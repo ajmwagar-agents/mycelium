@@ -108,7 +108,7 @@ Root: `vfs://fpl/artifacts/transmog-cfd-1212/`
 
 | path | content id | sha256 |
 |---|---|---|
-| `TransmogCFD.ipynb` | `blake3:8aa4b3a7bbf7032ee8f197ddfb2282a52969f07e8538a401d5f081df8ac893ae` | `ea0dfcef7c003d03170d5ef7ebe47edc9e2d83b9c420e191ec6842c140e2f204` |
+| `TransmogCFD.ipynb` | `blake3:d481963dc17732142f8f486d8e41c05f14f9a4077f6553ced0089c279a75962e` | `9e47980aa7c3a47f4d8a5849104e2a35119d6a7dd776d88bbf2f70ebc3681de5` |
 | `bentpipe-fine.obj` | `blake3:b375815d088a3f0c189b8b3fe96d90b1414e90a0ae2436099542ebb1babd97f0` | `cff1f7f3806060024528ab7b256eaefba5a0b96f2cb70431d45532ba762d5c2e` |
 | `bentpipe-coarse.obj` | `blake3:b5090977f23891803a11a81209566cda31738770bb9caaff8591574d542a7c3e` | `069331ec5d6659107fbbe32c2cdd6db446e2cf5d50efc4324533d744269db348` |
 | `mesh-report.json` | `blake3:50b19556f6e3c18e4c6026079d975d21cad75a719f936732ed2685c7dfc28bfb` | `d053980a9808718d3b00b54c7de6efc09258bc79daef8a12efeff11a4ac8d4b9` |
@@ -116,9 +116,9 @@ Root: `vfs://fpl/artifacts/transmog-cfd-1212/`
 | `rendered-webgpu.png` (GPU readback) | `blake3:a18bac905e90fb54dd37412a3bb3f12ed223c85c1c4c9180baf37d30421c26f0` | `ad6d76924574b05f062972d1abd862942699ef976d4086988a66b2e53104d865` |
 | `rendered-browser.png` (overlay screenshot) | `blake3:1a702796863d2b332e21c9a5d16cef4ef37ae623261289b2cf53f1b669c96064` | `b60aed17ae801b35b38d365132d48bdd125ed7facc84b323b2524e720ffb59ff` |
 | `scene.json` | `blake3:70d3d745bc25aaa5ce1099aa195024de14c4e84f5aec55b92dece98fed9751b8` | `9c194630ad6f44db3198db7414e5e92b292109e3926b45a0a4a4ad75847a6bd7` |
-| `flow-goals.json` | `blake3:6b0c447cc6069f383c7bc7de81c6259ee4a52d5ff9915714997c2170ea12b602` | `737097d020bec4d40c655821193a093f4c874f1463de21523b7d724029501471` |
+| `flow-goals.json` | `blake3:59b3e973630bef038a5a4150addb8a8f5963661d8e7ff4324d7bfc3cfe888d61` | `1d2b828771018791a016849313d78d7c963a07faed402d1f08e61b35b005d573` |
 | `browser-evidence.json` | `blake3:94503f81100c540c390bc76d9eaabd4059fb4bca994db0c14feea21fc941b4b1` | `053341aa02917c6230bd4c354bb00a6f7b476f5b8a3c1dc63598ea2e35a3fe21` |
-| `run-provenance.json` | `blake3:08283e39d492577fe9de19db143f833bb24dc3aa18ebd8ca67fee16644ebea9a` | `307c94fa31e8d0a642a235ca68d73afc6cfe8a73297b6eb6ec898093b2bbc192` |
+| `run-provenance.json` | `blake3:c4df5d369d0755ee7fdaf1be0a694ec310fdfef15822854085015d2bc2fc8a51` | `a6d570dbfcfc12b3389b0efcd12e709f57839db0e7832491c321f475ab4b4e43` |
 
 Also present: `assets/` (copied Mu renderer with the WGSL fix), `source/`
 (helper crate + builder + browser check), `soil-input.json`, and

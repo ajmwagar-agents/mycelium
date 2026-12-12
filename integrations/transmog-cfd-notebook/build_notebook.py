@@ -373,6 +373,11 @@ goals = {
          "target": None, "value": None,
          "value_source": "placeholder: no solver run",
          "convergence": {"mass_imbalance": 1e-6, "max_iterations": 500}},
+        {"id": "wall_force", "quantity": "force", "unit": "N",
+         "basis": "integral of pressure and wall shear over the wall patch (drag/force)",
+         "target": None, "value": None,
+         "value_source": "placeholder: no solver run",
+         "convergence": {"force_residual": 1e-5, "max_iterations": 500}},
         {"id": "wall_heat_rejection", "quantity": "heat_flow", "unit": "W",
          "basis": "external wall at 80 °C, still air at 25 °C",
          "target": None, "value": thermal["heat_rejected_w_at_80c"],
@@ -492,7 +497,7 @@ md("""## 7 · Feature-surface coverage (generic names only)
 | Volume / tetrahedral mesh | **absent** | no `transmog-mesh`; gap assessment says missing |
 | OpenFOAM `polyMesh` export | **absent** | no writer in this checkout |
 | Boundary-condition schema | **present (typed, not applied to a solver)** | `transmog.cfd.goals.v1` |
-| Goals + convergence criteria | **present** | pressure drop, flow rate, heat rejection, wall temperature |
+| Goals + convergence criteria | **present** | pressure drop, flow rate, wall force, heat rejection, wall temperature |
 | Real goal values | **one analytic screen only** | `black_book::thermal::surface_loss` |
 | Solver run | **not run** | no OpenFOAM installed |
 | Mesh independence | **geometric comparison only** | coarse vs fine; no goal delta |
