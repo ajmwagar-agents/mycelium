@@ -57,6 +57,13 @@ pub struct Config {
     pub access_ttl: u64,
     pub refresh_ttl: u64,
     pub unibus_config: Option<PathBuf>,
+    /// Opaque access tokens preserve the current gateway contract and need no
+    /// signing key. JWT mode is opt-in for exporters that need JWKS.
+    pub opaque: bool,
+    /// SHA-256 hex digests of accepted internal service credentials. This lets
+    /// existing service tokens authorize state calls without copying a new
+    /// shared secret to every node.
+    pub admin_hashes: Vec<String>,
 }
 
 impl Config {
@@ -75,6 +82,8 @@ impl Config {
             access_ttl: ACCESS_TTL_SEC,
             refresh_ttl: REFRESH_TTL_SEC,
             unibus_config: None,
+            opaque: false,
+            admin_hashes: Vec::new(),
         }
     }
 }
@@ -152,9 +161,10 @@ struct Engine {
     secrets: Box<dyn SecretSource>,
     _lock: File,
     epoch: u64,
-    key: KeyView,
+    key: Option<KeyView>,
     previous_key: Option<KeyView>,
-    admin_token: Zeroizing<String>,
+    admin_token: Option<Zeroizing<String>>,
+    admin_hashes: Vec<String>,
     mutations: u64,
 }
 
@@ -205,8 +215,21 @@ impl Engine {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             .saturating_add(1);
-        let key = load_key(&*secrets, &config)?;
-        let admin_token = load_admin(&*secrets, &config)?;
+        let key = if config.opaque {
+            None
+        } else {
+            Some(load_key(&*secrets, &config)?)
+        };
+        let admin_token = if config.admin_hashes.is_empty() {
+            Some(load_admin(&*secrets, &config)?)
+        } else {
+            None
+        };
+        let admin_hashes = config.admin_hashes.clone();
+        let key_id = key
+            .as_ref()
+            .map(|key| key.kid.clone())
+            .unwrap_or_else(|| "opaque".into());
         let authority = json!({
             "schema": AUTHORITY_SCHEMA,
             "owner": config.owner,
@@ -215,8 +238,8 @@ impl Engine {
             "issuer": config.issuer,
             "audience": config.audience,
             "resource": config.resource,
-            "key_id": key.kid,
-            "jwks_digest": jwks_digest(std::slice::from_ref(&key)),
+            "key_id": key_id,
+            "jwks_digest": key.as_ref().map(|key| jwks_digest(std::slice::from_ref(key))).unwrap_or_else(|| hash(b"opaque")),
             "updated_at": now(),
         });
         store.put_record(&config.book, "authority", AUTHORITY_SCHEMA, 1, authority)?;
@@ -229,6 +252,7 @@ impl Engine {
             key,
             previous_key: None,
             admin_token,
+            admin_hashes,
             mutations: 0,
         })
     }
@@ -251,8 +275,8 @@ impl Engine {
             "issuer": self.config.issuer,
             "audience": self.config.audience,
             "resource": self.config.resource,
-            "key_id": self.key.kid,
-            "jwks_sha256": jwks_digest(std::slice::from_ref(&self.key)),
+            "key_id": self.key.as_ref().map(|key| key.kid.clone()).unwrap_or_else(|| "opaque".into()),
+            "jwks_sha256": self.key.as_ref().map(|key| jwks_digest(std::slice::from_ref(key))).unwrap_or_else(|| hash(b"opaque")),
             "previous_key_id": self.previous_key.as_ref().map(|key| key.kid.clone()),
             "mutations": self.mutations,
             "records_revision": watermark.revision,
@@ -261,7 +285,10 @@ impl Engine {
     }
 
     pub fn jwks(&self) -> Value {
-        let mut keys = vec![self.key.jwk.clone()];
+        let mut keys = Vec::new();
+        if let Some(key) = &self.key {
+            keys.push(key.jwk.clone());
+        }
         if let Some(previous) = &self.previous_key {
             keys.push(previous.jwk.clone());
         }
@@ -269,14 +296,29 @@ impl Engine {
     }
 
     pub fn admin_matches(&self, token: &str) -> bool {
-        token == self.admin_token.as_str()
+        if !self.admin_hashes.is_empty() {
+            let digest = hash(token.as_bytes());
+            return self
+                .admin_hashes
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&digest));
+        }
+        self.admin_token
+            .as_ref()
+            .map(|value| token == value.as_str())
+            .unwrap_or(false)
     }
 
     pub fn reload_key(&mut self) -> Result<Value> {
+        if self.config.opaque {
+            return Ok(self.health());
+        }
         let key = load_key(&*self.secrets, &self.config)?;
-        if key.kid != self.key.kid {
-            let previous = std::mem::replace(&mut self.key, key);
-            self.previous_key = Some(previous);
+        if self.key.as_ref().map(|current| current.kid.as_str()) != Some(key.kid.as_str()) {
+            let previous = self.key.replace(key);
+            if let Some(previous) = previous {
+                self.previous_key = Some(previous);
+            }
             self.write_authority()?;
         }
         Ok(self.health())
@@ -320,10 +362,14 @@ impl Engine {
                 "family_id": family,
                 "grant_id": grant_id(&grant.client_id, &grant.email),
                 "client_id": grant.client_id,
+                "email": grant.email,
                 "subject": grant.subject,
                 "issuer": grant.issuer,
+                "tenant": grant.tenant,
                 "audience": self.config.audience,
                 "scopes": grant.scopes,
+                "consent": grant.consent,
+                "consent_expires_at": grant.consent_expires_at,
                 "issued_at": now,
                 "expires_at": now + self.config.access_ttl,
                 "generation": generation,
@@ -521,6 +567,9 @@ impl Engine {
             "audience": record.fields.get("audience"),
             "family_id": family,
             "scopes": scopes,
+            "consent": record.fields.get("consent").cloned().unwrap_or(Value::Null),
+            "consent_expires_at": record.fields.get("consent_expires_at").cloned().unwrap_or(Value::Null),
+            "email": record.fields.get("email").cloned().unwrap_or(Value::Null),
             "expires_at": expires,
         }))
     }
@@ -599,8 +648,8 @@ impl Engine {
                 "issuer": self.config.issuer,
                 "audience": self.config.audience,
                 "resource": self.config.resource,
-                "key_id": self.key.kid,
-                "jwks_digest": jwks_digest(std::slice::from_ref(&self.key)),
+                "key_id": self.key.as_ref().map(|key| key.kid.clone()).unwrap_or_else(|| "opaque".into()),
+                "jwks_digest": self.key.as_ref().map(|key| jwks_digest(std::slice::from_ref(key))).unwrap_or_else(|| hash(b"opaque")),
                 "updated_at": now(),
             }),
         )?;
@@ -608,6 +657,10 @@ impl Engine {
     }
 
     fn sign_access(&self, grant: &Grant, family: &str, generation: u64) -> Result<String> {
+        if self.config.opaque {
+            return Ok(random_token(32));
+        }
+        let key_view = self.key.as_ref().context("JWT mode has no signing key")?;
         let pem = self
             .secrets
             .lease(&self.config.key_ref, &self.config.key_purpose, 60_000)?;
@@ -630,7 +683,7 @@ impl Engine {
             "exp": now + self.config.access_ttl,
         });
         let mut header = Header::new(jsonwebtoken::Algorithm::RS256);
-        header.kid = Some(self.key.kid.clone());
+        header.kid = Some(key_view.kid.clone());
         jsonwebtoken::encode(&header, &claims, &key).context("sign access token")
     }
 
@@ -699,6 +752,104 @@ impl Authority {
     pub fn revoke(&self, token: &str) -> Result<Value> {
         self.inner.lock().unwrap().revoke(token)
     }
+}
+
+/// Import redacted legacy OAuth state (hashes and metadata only) from one or
+/// more gateway `state.json` snapshots. No plaintext token is required or read.
+pub fn import_legacy(config: &Config, state_paths: &[PathBuf]) -> Result<Value> {
+    let mut store =
+        fungos_records::Store::open(&config.records_root, &config.records_root.join("device_id"))?;
+    let mut access = 0u64;
+    let mut refresh = 0u64;
+    let mut families = 0u64;
+    for path in state_paths {
+        let value: Value = serde_json::from_slice(
+            &fs::read(path).with_context(|| format!("read legacy state {}", path.display()))?,
+        )
+        .with_context(|| format!("parse legacy state {}", path.display()))?;
+        for (group, kind) in [("tokens", "access"), ("refresh", "refresh")] {
+            let Some(entries) = value.get(group).and_then(Value::as_object) else {
+                continue;
+            };
+            for (token_hash, record) in entries {
+                if token_hash.len() < 16 {
+                    continue;
+                }
+                let entity = format!("{kind}:{token_hash}");
+                if store.get_optional(&config.book, &entity)?.is_some() {
+                    continue;
+                }
+                let family = format!("legacy-{kind}-{}", &token_hash[..16]);
+                if store
+                    .get_optional(&config.book, &format!("family:{family}"))?
+                    .is_none()
+                {
+                    store.put_record(
+                        &config.book,
+                        &format!("family:{family}"),
+                        FAMILY_SCHEMA,
+                        1,
+                        json!({"created_at": now(), "revoked_at": Value::Null, "generation": 0}),
+                    )?;
+                    families += 1;
+                }
+                let client_id = record
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let email = record.get("email").and_then(Value::as_str).unwrap_or("");
+                let scopes = record.get("scopes").cloned().unwrap_or_else(|| json!([]));
+                let common = json!({
+                    "family_id": family,
+                    "grant_id": grant_id(client_id, email),
+                    "client_id": client_id,
+                    "email": email,
+                    "subject": record.get("subject").cloned().unwrap_or(Value::Null),
+                    "issuer": record.get("issuer").and_then(Value::as_str).unwrap_or(&config.issuer),
+                    "tenant": record.get("tenant").cloned().unwrap_or(Value::Null),
+                    "scopes": scopes,
+                    "consent": record.get("consent").cloned().unwrap_or(Value::Null),
+                    "consent_expires_at": record.get("consent_expires_at").cloned().unwrap_or(json!(0)),
+                    "issued_at": record.get("issued_at").cloned().unwrap_or(json!(now())),
+                    "expires_at": record.get("expires_at").cloned().unwrap_or(json!(0)),
+                    "token_hash": token_hash,
+                });
+                let mut fields = common.as_object().cloned().unwrap_or_default();
+                if kind == "access" {
+                    fields.insert(
+                        "audience".into(),
+                        record
+                            .get("audience")
+                            .cloned()
+                            .unwrap_or_else(|| json!(config.audience)),
+                    );
+                    fields.insert("generation".into(), json!(0));
+                    fields.insert("revoked".into(), json!(false));
+                    store.put_record(
+                        &config.book,
+                        &entity,
+                        ACCESS_SCHEMA,
+                        1,
+                        Value::Object(fields),
+                    )?;
+                    access += 1;
+                } else {
+                    fields.insert("generation".into(), json!(1));
+                    fields.insert("status".into(), json!("active"));
+                    fields.insert("replaced_by".into(), Value::Null);
+                    store.put_record(
+                        &config.book,
+                        &entity,
+                        REFRESH_SCHEMA,
+                        1,
+                        Value::Object(fields),
+                    )?;
+                    refresh += 1;
+                }
+            }
+        }
+    }
+    Ok(json!({"ok": true, "access": access, "refresh": refresh, "families": families}))
 }
 
 fn load_key(secrets: &dyn SecretSource, config: &Config) -> Result<KeyView> {
@@ -929,6 +1080,48 @@ mod tests {
         assert_ne!(health["key_id"], old_health["key_id"]);
         assert_eq!(jwks["keys"].as_array().unwrap().len(), 2);
         assert!(authority.validate(&issued.access_token, "mcp:read").is_ok());
+    }
+
+    #[test]
+    fn opaque_mode_and_legacy_hash_import_preserve_existing_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(StaticSecrets::new("", ""));
+        let mut config = Config::new(dir.path(), "opaque-test");
+        config.opaque = true;
+        config.admin_hashes = vec![hash(b"admin-test-token")];
+        let authority = Authority::open(config.clone(), Box::new(Arc::clone(&secrets))).unwrap();
+        let issued = authority.issue(grant()).unwrap();
+        assert!(!issued.access_token.contains('.'));
+        assert!(authority.validate(&issued.access_token, "mcp:read").is_ok());
+        assert!(authority
+            .refresh("client-test", &issued.refresh_token)
+            .is_ok());
+
+        let legacy_access = "legacy-access-token";
+        let legacy_refresh = "legacy-refresh-token";
+        let state = json!({
+            "tokens": { hash(legacy_access): {
+                "client_id": "legacy-client", "email": "legacy@fpl.dev", "subject": "legacy-subject",
+                "issuer": "https://sso.fpl.dev", "tenant": "fpl", "scopes": ["mcp:read"],
+                "consent": Value::Null, "consent_expires_at": 0, "issued_at": now(),
+                "expires_at": now() + 60, "audience": "https://mcp.fpl.dev/mcp"
+            }},
+            "refresh": { hash(legacy_refresh): {
+                "client_id": "legacy-client", "email": "legacy@fpl.dev", "subject": "legacy-subject",
+                "issuer": "https://sso.fpl.dev", "tenant": "fpl", "scopes": ["mcp:read"],
+                "consent": Value::Null, "consent_expires_at": 0, "issued_at": now(),
+                "expires_at": now() + 600
+            }}
+        });
+        let path = dir.path().join("legacy-state.json");
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let summary = import_legacy(&config, &[path]).unwrap();
+        assert_eq!(summary["access"], 1);
+        assert_eq!(summary["refresh"], 1);
+        drop(authority);
+        let authority = Authority::open(config, Box::new(secrets)).unwrap();
+        assert!(authority.validate(legacy_access, "mcp:read").is_ok());
+        assert!(authority.refresh("legacy-client", legacy_refresh).is_ok());
     }
 
     #[test]

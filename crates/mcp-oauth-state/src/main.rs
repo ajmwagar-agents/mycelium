@@ -32,6 +32,13 @@ fn run() -> Result<()> {
     config.access_ttl = args.access_ttl;
     config.refresh_ttl = args.refresh_ttl;
     config.unibus_config = args.unibus_config.clone();
+    config.opaque = args.opaque;
+    config.admin_hashes = args.admin_hashes.clone();
+    if !args.import_states.is_empty() {
+        let summary = mcp_oauth_state::import_legacy(&config, &args.import_states)?;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
     let source = Arc::new(HybridSecrets {
         geode: GeodeSource::new(args.geode_socket.clone()),
         admin_file: args.admin_token_file.clone(),
@@ -244,6 +251,9 @@ struct Args {
     refresh_ttl: u64,
     unibus_config: Option<PathBuf>,
     upstream: Option<String>,
+    opaque: bool,
+    admin_hashes: Vec<String>,
+    import_states: Vec<PathBuf>,
 }
 
 impl Args {
@@ -267,6 +277,9 @@ impl Args {
             refresh_ttl: 30 * 24 * 3600,
             unibus_config: None,
             upstream: None,
+            opaque: false,
+            admin_hashes: Vec::new(),
+            import_states: Vec::new(),
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -293,8 +306,11 @@ impl Args {
                 "--refresh-ttl" => args.refresh_ttl = val("--refresh-ttl")?.parse()?,
                 "--unibus-config" => args.unibus_config = Some(val("--unibus-config")?.into()),
                 "--upstream" => args.upstream = Some(val("--upstream")?),
+                "--opaque-tokens" => args.opaque = true,
+                "--admin-token-sha256" => args.admin_hashes.push(val("--admin-token-sha256")?),
+                "--import-state" => args.import_states.push(val("--import-state")?.into()),
                 "-h" | "--help" => {
-                    println!("usage: mcp-oauth-state [--records-root DIR] [--listen ADDR] [--upstream URL] [--geode-socket PATH] [--key-ref REF] [--admin-ref REF] [--admin-token-file FILE] [--unibus-config FILE]");
+                    println!("usage: mcp-oauth-state [--records-root DIR] [--listen ADDR] [--upstream URL] [--geode-socket PATH] [--key-ref REF] [--admin-ref REF] [--admin-token-file FILE] [--opaque-tokens] [--admin-token-sha256 HEX]... [--import-state FILE]... [--unibus-config FILE]");
                     std::process::exit(0);
                 }
                 other => bail!("unknown argument {other}"),

@@ -2,8 +2,9 @@
 
 Native authoritative OAuth state for an anycast MCP front door.
 
-Status: **staged native authority + follower; isolated live qualification passed;
-production cutover not performed.** The current public OAuth gateway remains the
+Status: **native authority + follower; isolated live qualification passed; production
+gateway integration is being rolled out.** Opaque-token mode preserves the existing
+gateway token contract and needs no new signing key or credential. The current public OAuth gateway remains the
 rollback path and no production route, token, grant, TTL, key, or credential was
 changed by this crate.
 
@@ -51,12 +52,16 @@ when it is unavailable. They never keep a second token or grant store.
 - Revocation is family-wide: every access and refresh token carries a
   `family_id`, and `revoke` writes `revoked_at` on that family. All nodes forward
   to the same authority, so revocation is global.
-- Access tokens are RS256 JWTs with a stable `iss`, `aud`, `resource`, `kid`,
-  `sub`, `client_id`, `scope`, `family_id`, `jti`, `iat`, `exp`. JWKS is served
-  from the Geode-leased public key. On rotation the previous public key remains
-  in JWKS for overlap.
+- Access tokens are opaque by default, matching the current gateway contract and
+  requiring no new signing key. `--opaque-tokens` hashes the token but never
+  persists it. JWT/JWKS mode remains available when a Geode signing key is
+  configured; the previous public key stays in JWKS during rotation.
+- Internal service auth may use `--admin-token-sha256` with existing service
+  token hashes. No new shared secret has to be copied to every node.
 - The follower requires the admin credential and has no local state. It does not
   synthesize a fallback authority.
+- `--import-state FILE` migrates redacted legacy gateway state: token hashes and
+  metadata only. No plaintext access/refresh token is needed or read.
 
 ## HTTP API
 
@@ -92,6 +97,23 @@ mcp-oauth-state \
   --geode-socket ~/.geode/geode.sock \
   --key-ref geode://mcp/oauth/signing-key --key-purpose oauth2.id \
   --admin-ref geode://mcp/oauth/state-admin --admin-purpose mcp.invoke
+```
+
+Opaque production mode (no signing key; existing service token hashes):
+
+```sh
+mcp-oauth-state --records-root ... --listen 100.80.85.86:18831 \
+  --opaque-tokens \
+  --admin-token-sha256 <sha256-of-agora-backend-token> \
+  --admin-token-sha256 <sha256-of-pris-backend-token>
+```
+
+Legacy migration (run before starting the authority):
+
+```sh
+mcp-oauth-state --records-root ... --book mcp/oauth --opaque-tokens \
+  --import-state /path/to/agora/state.json \
+  --import-state /path/to/pris/state.json
 ```
 
 Follower (any node, no local state):
