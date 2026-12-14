@@ -443,6 +443,20 @@ impl Engine {
             .context("refresh family is missing")?
             .to_string();
         self.ensure_family_active(&family)?;
+        if record
+            .fields
+            .get("consent")
+            .map(|value| !value.is_null())
+            .unwrap_or(false)
+            && record
+                .fields
+                .get("consent_expires_at")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                <= now()
+        {
+            bail!("consent expired");
+        }
         let grant = Grant {
             client_id: client_id.into(),
             email: record
@@ -544,6 +558,20 @@ impl Engine {
             .and_then(Value::as_str)
             .context("family missing")?;
         self.ensure_family_active(family)?;
+        if record
+            .fields
+            .get("consent")
+            .map(|value| !value.is_null())
+            .unwrap_or(false)
+            && record
+                .fields
+                .get("consent_expires_at")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                <= now()
+        {
+            bail!("consent expired");
+        }
         let scopes: Vec<String> = record
             .fields
             .get("scopes")
