@@ -1,0 +1,44 @@
+{
+  "schema": "mcp.oauth.state.evidence.v1",
+  "at": "2026-12-14T10:45:00Z",
+  "host": "Averys-Mac-Studio.local",
+  "fixture": {
+    "authority": "127.0.0.1:18841",
+    "follower": "127.0.0.1:18842",
+    "geode": "isolated encrypted FileBackend at /tmp/mcp-oauth-state-live/geode.db",
+    "records": "isolated Records root /tmp/mcp-oauth-state-live/records",
+    "issuer": "https://mcp.fpl.dev",
+    "audience": "https://mcp.fpl.dev/mcp",
+    "resource": "https://mcp.fpl.dev/mcp"
+  },
+  "observed": {
+    "initial_epoch": 1,
+    "restart_epoch": 2,
+    "failover_restart_epoch": 3,
+    "initial_key_id": "mcp-oauth-882e71e15ff86343",
+    "rotated_key_id": "mcp-oauth-20c58fea92686d64",
+    "jwks_after_rotation": 2,
+    "issue_status": 200,
+    "validate_on_authority": "valid",
+    "validate_on_follower": "valid",
+    "concurrent_refresh_codes": [200, 400],
+    "replay_old_refresh": 400,
+    "revoke_status": 200,
+    "validate_after_revoke": "family revoked",
+    "follower_with_authority_down": 503,
+    "validate_after_authority_restart_same_records": "valid",
+    "rotated_jwt_kid": "mcp-oauth-20c58fea92686d64",
+    "old_access_after_rotation": "valid"
+  },
+  "tests": {
+    "cargo_test_p_mcp_oauth_state": "4 passed, 0 failed",
+    "release_binary_sha256": "efdf3f04750ecdf7124f0afdbe27f4f6d6929d61511b50a426986bdb1f383b97"
+  },
+  "not_exercised": [
+    "live isolated Unibus hub invalidation",
+    "production MJS gateway cutover",
+    "authority failover to a different host with shared/replicated Records",
+    "operator-authorized production key rotation"
+  ],
+  "redaction": "No plaintext access token, refresh token, JWT, signing key, admin token, or Geode secret is included."
+}
