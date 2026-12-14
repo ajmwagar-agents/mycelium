@@ -24,6 +24,14 @@ pub enum Request {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Durable reservation planner state (read-only).
+    ReservationStatus,
+    /// Run one bounded reconciliation step. The daemon writes only when
+    /// `write` is explicit; the same function is called by the Pulse action.
+    ReservationReconcile {
+        #[serde(default)]
+        write: bool,
+    },
     NodeObserve,
     NodeRefresh {
         write: bool,

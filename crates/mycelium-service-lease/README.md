@@ -92,3 +92,14 @@ second scheduler.
 The ledger is a planner, not a distributed scheduler. It relies on
 `placement::Store` for single-host authoritative epoch fencing and on the
 caller to feed fresh `Node` observations from the existing fleet-health path.
+
+`myceliumd` persists the planner in `$MYCELIUM_HOME/reservation.json` and calls
+`reconcile` from the existing `system.reservation-reconcile` Pulse action. The
+same step is available as `mycelium reservation reconcile --write`. The Soil
+projection is `wit/soil-reservation.wit`; it exports decisions and evidence, not
+placement authority or provider secrets.
+
+`tests/fleet_migration.rs` qualifies local-first placement, a dirty
+Theseus/Pris/Batty migration, Records/VFS scoped evidence, epoch fencing, and
+simulated Boat scale-up/down against the real `Store` and `Drain` APIs. It
+never calls a paid provider.

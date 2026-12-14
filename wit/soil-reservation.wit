@@ -1,0 +1,250 @@
+// Bounded placement reservation for the existing Pulse scheduler.
+//
+// This package is the Soil-facing projection of
+// `mycelium-service-lease::reservation`. It deliberately does not define a
+// scheduler, a placement registry, or a provider credential:
+//
+// - Pulse calls `reconcile` from `system.reservation-reconcile`.
+// - `placement::Store` remains the owner/epoch fence.
+// - `drain::Drain` remains the checkpoint/Records/VFS gate.
+// - paid Bob/Boat capacity is never provisioned by `plan` or `reconcile`;
+//   a caller may commit only a decision with verified authorization.
+//
+// The host may project this interface over the daemon RPC
+// (`reservation_status`, `reservation_reconcile`) and the existing
+// `mycelium reservation` client. No Spore receives a placement authority or a
+// provider secret through this interface.
+
+package soil:reservation@0.1.0;
+
+interface planner {
+  record resource-vector {
+    cpu-millis: u64,
+    memory-bytes: u64,
+    disk-bytes: u64,
+    accelerators: u32,
+  }
+
+  enum priority {
+    disposable,
+    batch,
+    standard,
+    interactive,
+    critical,
+  }
+
+  enum affinity {
+    local-only,
+    prefer-local,
+    any,
+  }
+
+  record request {
+    workload: string,
+    owner: string,
+    priority: priority,
+    vector: resource-vector,
+    ttl-secs: u64,
+    affinity: affinity,
+    preferred-node: option<string>,
+    migratable: bool,
+    dirty-state: bool,
+  }
+
+  record node {
+    id: string,
+    endpoint: string,
+    local: bool,
+    capacity: resource-vector,
+    used: resource-vector,
+    reservable: bool,
+    observed-at: u64,
+  }
+
+  record authorization {
+    verified: bool,
+    reference: string,
+    max-spend-units: u64,
+    max-ttl-secs: u64,
+  }
+
+  enum provider-kind {
+    bob,
+    boat,
+    other,
+  }
+
+  record elastic-supplier {
+    id: string,
+    provider: provider-kind,
+    simulated: bool,
+    authorization: option<authorization>,
+    unit-cost-units: u64,
+    slot-limit: u32,
+    scale-down-after-secs: u64,
+    hysteresis-secs: u64,
+  }
+
+  record policy {
+    local-first: bool,
+    max-observation-age-secs: u64,
+    migration-deadline-secs: u64,
+    elastic: list<elastic-supplier>,
+  }
+
+  record node-placement {
+    node: string,
+    endpoint: string,
+  }
+
+  record elastic-placement {
+    supplier: string,
+    provider: provider-kind,
+    simulated: bool,
+    spend-units: u64,
+    ttl-secs: u64,
+  }
+
+  variant placement {
+    local(node-placement),
+    remote(node-placement),
+    elastic(elastic-placement),
+    blocked(string),
+  }
+
+  record preemption {
+    workload: string,
+    priority: priority,
+    vector: resource-vector,
+  }
+
+  record decision {
+    placement: placement,
+    preempt: list<preemption>,
+    spend-units: u64,
+  }
+
+  record grant {
+    workload: string,
+    owner: string,
+    priority: priority,
+    vector: resource-vector,
+    node: string,
+    endpoint: string,
+    epoch: u64,
+    granted-at: u64,
+    expires-at: u64,
+    provider: option<string>,
+    migratable: bool,
+    state: string,
+  }
+
+  record node-reservation-request {
+    node: string,
+    owner: string,
+    priority: priority,
+    reason: string,
+    ttl-secs: u64,
+  }
+
+  record evacuation-task {
+    workload: string,
+    source: string,
+    target: placement,
+    deadline: u64,
+  }
+
+  record evacuation {
+    node: string,
+    owner: string,
+    priority: priority,
+    reason: string,
+    granted-at: u64,
+    expires-at: u64,
+    tasks: list<evacuation-task>,
+  }
+
+  record release-action {
+    workload: string,
+    reason: string,
+  }
+
+  record migrate-action {
+    workload: string,
+    source: string,
+    deadline: u64,
+  }
+
+  record scale-down-action {
+    supplier: string,
+    idle-secs: u64,
+  }
+
+  variant action {
+    release(release-action),
+    migrate(migrate-action),
+    node-available(string),
+    scale-down(scale-down-action),
+  }
+
+  record restore-receipt {
+    scope: string,
+    checkpoint: list<u8>,
+    restored-checkpoint: list<u8>,
+    records-watermark: u64,
+    target-owner: string,
+    target-epoch: u64,
+    resume: string,
+    restored-at-ms: u64,
+    receipt: list<u8>,
+  }
+
+  record busy-detail {
+    node: string,
+    workloads: list<string>,
+  }
+
+  record epoch-detail {
+    current: u64,
+    offered: u64,
+  }
+
+  variant error {
+    invalid-request(string),
+    duplicate-workload,
+    preemption-required,
+    node-busy(busy-detail),
+    unknown-grant(string),
+    grant-not-draining(string),
+    stale-epoch(epoch-detail),
+    unauthorized-elastic(string),
+    budget-exhausted(string),
+    elastic-ttl-exceeded(string),
+    no-elastic-slot(string),
+    restore-rejected(string),
+  }
+
+  /// Pure planning: local-first, no mutation, no spend.
+  plan: func(now-ms: u64, request: request, nodes: list<node>, policy: policy) -> result<decision, error>;
+
+  /// Commit a non-preempting decision. A preemption decision must be drained
+  /// and restored first; this function refuses to skip that gate.
+  commit: func(now-ms: u64, request: request, decision: decision, policy: policy) -> result<grant, error>;
+
+  /// Take a node for a higher-priority workload. Only lower-priority,
+  /// migratable grants owned by this ledger are evacuated. Live/protected or
+  /// non-migratable work returns `node-busy`, never a guessed eviction.
+  reserve-node: func(now-ms: u64, request: node-reservation-request, nodes: list<node>, policy: policy) -> result<evacuation, error>;
+
+  /// Complete only after the real drain, scoped VFS/Records evidence, restore
+  /// receipt, and target epoch have been verified by the caller.
+  complete-migration: func(now-ms: u64, workload: string, target: placement, target-owner: string, target-epoch: u64, receipt: restore-receipt, policy: policy) -> result<grant, error>;
+
+  /// The bounded Pulse step: expire leases, emit drain/scale actions, and
+  /// return reserved nodes. It spends nothing.
+  reconcile: func(now-ms: u64, policy: policy) -> list<action>;
+}
+
+world pulse-reservation {
+  export planner;
+}

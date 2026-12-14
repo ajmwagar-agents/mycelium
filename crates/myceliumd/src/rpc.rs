@@ -966,6 +966,22 @@ impl Daemon {
                     .runs(id.as_deref(), limit.unwrap_or(50)),
             )
             .map_err(json_err),
+            Request::ReservationStatus => {
+                to_value(crate::reservation::status().map_err(MyceliumError::Validation)?)
+                    .map_err(json_err)
+            }
+            Request::ReservationReconcile { write } => {
+                if !write {
+                    return Err(MyceliumError::WritesNotPermitted(
+                        "reservation reconcile requires --write".into(),
+                    ));
+                }
+                to_value(
+                    crate::reservation::reconcile(crate::pulse::now_ms())
+                        .map_err(MyceliumError::Validation)?,
+                )
+                .map_err(json_err)
+            }
             Request::Drivers => to_value(self.drivers.iter().map(|d| d.name()).collect::<Vec<_>>())
                 .map_err(json_err),
             Request::DeviceAdd {

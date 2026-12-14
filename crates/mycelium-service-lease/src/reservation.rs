@@ -22,6 +22,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::drain::{Digest, Drain, Failure, Phase};
 use crate::placement::Claim;
 
@@ -33,7 +35,7 @@ pub const MAX_RESERVATION_TTL_SECS: u64 = 86_400;
 /// that cannot finish promptly must fail closed instead of blocking a node.
 pub const MAX_MIGRATION_SECS: u64 = 3_600;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ResourceVector {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
@@ -101,7 +103,8 @@ impl ResourceVector {
 
 /// Higher priority is more protected. Migration is only allowed from a lower
 /// priority to a strictly higher one, never between equals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Priority {
     Disposable,
     Batch,
@@ -122,7 +125,8 @@ impl Priority {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Affinity {
     /// The workload must stay on the node that observed it.
     LocalOnly,
@@ -132,7 +136,7 @@ pub enum Affinity {
     Any,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub workload: String,
     pub owner: String,
@@ -202,7 +206,7 @@ impl Request {
 /// One observation of a node. `used` includes every workload the reporter can
 /// see, including reservations granted by this ledger. A stale observation is
 /// never used for placement.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
     pub endpoint: String,
@@ -219,7 +223,8 @@ impl Node {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     Bob,
     Boat,
@@ -228,7 +233,7 @@ pub enum ProviderKind {
 
 /// The evidence that paid capacity was explicitly authorized. An empty
 /// reference or unverified flag is never enough to spend.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authorization {
     pub verified: bool,
     pub reference: String,
@@ -248,7 +253,7 @@ impl Authorization {
 /// A Bob dynamic-builder or Boat sandbox provider, bounded by an existing
 /// authorization. `simulated` capacity is a dry-run observation and spends
 /// nothing; it is the correct first step before any real provider is enabled.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElasticSupplier {
     pub id: String,
     pub provider: ProviderKind,
@@ -294,14 +299,14 @@ impl ElasticSupplier {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderUsage {
     pub spent_units: u64,
     pub active_slots: u32,
     pub last_used_at: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     pub local_first: bool,
     /// Ignore node observations older than this. Zero is rejected by `plan`.
@@ -321,7 +326,8 @@ impl Default for Policy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BlockReason {
     NoCapacity,
     LocalRequired,
@@ -332,7 +338,8 @@ pub enum BlockReason {
     NoElasticSlot,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Placement {
     Local {
         node: String,
@@ -352,14 +359,14 @@ pub enum Placement {
     Blocked(BlockReason),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preemption {
     pub workload: String,
     pub priority: Priority,
     pub vector: ResourceVector,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
     pub placement: Placement,
     pub preempt: Vec<Preemption>,
@@ -380,14 +387,15 @@ impl Decision {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GrantState {
     Active,
     Draining,
     Released,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub workload: String,
     pub owner: String,
@@ -403,7 +411,7 @@ pub struct Grant {
     pub state: GrantState,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeReservation {
     pub node: String,
     pub owner: String,
@@ -413,7 +421,7 @@ pub struct NodeReservation {
     pub expires_at: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeReservationRequest {
     pub node: String,
     pub owner: String,
@@ -440,7 +448,7 @@ impl NodeReservationRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvacuationTask {
     pub workload: String,
     pub source: String,
@@ -448,20 +456,22 @@ pub struct EvacuationTask {
     pub deadline: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evacuation {
     pub node: String,
     pub reservation: NodeReservation,
     pub tasks: Vec<EvacuationTask>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReleaseReason {
     Expired,
     Released,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     Release {
         workload: String,
@@ -543,7 +553,7 @@ impl std::error::Error for ReservationError {}
 /// A local, deterministic planning ledger. It does not run anything itself;
 /// a Pulse action (or an operator command) calls `reconcile` and executes the
 /// returned actions. The ledger only knows about workloads it granted.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Ledger {
     grants: BTreeMap<String, Grant>,
     next_epoch: BTreeMap<String, u64>,
@@ -556,8 +566,23 @@ impl Ledger {
         Self::default()
     }
 
+    /// Serialize the durable planner state. Pulse owns the file and the clock;
+    /// this module owns only the schema so a reconciliation can resume after a
+    /// daemon restart without inventing a second scheduler or registry.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
     pub fn grants(&self) -> impl Iterator<Item = &Grant> {
         self.grants.values()
+    }
+
+    pub fn node_reservations(&self) -> impl Iterator<Item = &NodeReservation> {
+        self.nodes.values()
     }
 
     pub fn grant(&self, workload: &str) -> Option<&Grant> {

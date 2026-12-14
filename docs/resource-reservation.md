@@ -11,7 +11,9 @@ or paid-capacity path.
 | Owner/epoch fencing and side-effect lock | `mycelium-service-lease::placement::Store` |
 | Drain, checkpoint, VFS/Records flush, replica verification, lease withdrawal | `mycelium-service-lease::drain::Drain` |
 | Restore/resume proof | `reservation::RestoreReceipt` bound to the drain scope and Theseus resume identity |
-| Periodic reconciliation | `Ledger::reconcile` called by an existing Pulse action |
+| Periodic reconciliation | `Ledger::reconcile` called by the existing Pulse action `system.reservation-reconcile` |
+| Durable planner state | `$MYCELIUM_HOME/reservation.json` owned by `myceliumd` |
+| Shell/Soil host projection | `mycelium reservation status|reconcile`; `wit/soil-reservation.wit` |
 | Node health and free capacity observations | existing `HostHealth` / fleet observation path |
 | Bob dynamic builders / Boat sandboxes | `ElasticSupplier` with explicit authorization, spend and TTL bounds |
 | Incident persistence | existing Pulse or Unibus incident payloads |
@@ -28,6 +30,26 @@ or paid-capacity path.
    workloads the ledger does not own are never guessed at.
 5. Node reservations fail closed with `NodeBusy` when a protected or
    non-migratable grant remains.
+
+## Pulse, CLI, and Soil projection
+
+Pulse owns the only timer. `system.reservation-reconcile` runs every five
+minutes (jittered at startup) and records its actions in the normal Pulse run
+history. It loads `$MYCELIUM_HOME/reservation.json`, calls
+`Ledger::reconcile`, and atomically writes the next state. A missing file is an
+empty ledger, not an error; an unknown schema fails closed rather than guessing.
+
+The same function is exposed without a second scheduler:
+
+```sh
+mycelium reservation status [--json]
+mycelium reservation reconcile --write [--json]
+```
+
+`wit/soil-reservation.wit` is the Soil-facing projection. It exports planning
+and evidence-shaped decisions, not placement authority or provider secrets. A
+Spore may render actions, but the daemon still owns the clock, the placement
+epoch fence, and the drain gates.
 
 ## Migration evidence
 
@@ -80,6 +102,31 @@ For the current local gaming relief, the safe sequence is:
 No step in this contract creates paid Boat/Bob capacity. Real capacity requires
 an already verified authorization and a bounded TTL; otherwise the plan stays
 blocked.
+
+## Qualification
+
+`crates/mycelium-service-lease/tests/fleet_migration.rs` is an executable
+qualification against the real APIs, not a second simulator. It covers:
+
+- automatic local-first placement (`pris` local beats a roomier remote node);
+- a disposable Theseus render workload evacuated from `pris` to `batty` so a
+  Critical local-gaming reservation can take `pris`;
+- a dirty-store refusal, then a clean checkpoint, scoped Records/VFS evidence,
+  two independent replica domains, exact lease withdrawal, safe shutdown, and
+  a restore receipt with the Theseus resume identity;
+- target epoch advancement and a stale source epoch refused at the side-effect
+  sink;
+- simulated Boat scale-up with zero spend, expiry plus hysteresis, and one
+  scale-down action;
+- unverified paid Boat capacity blocked with zero spend, and LocalOnly affinity
+  never borrowing a remote node.
+
+The test runs on a fleet builder, not on the live gaming host:
+
+```sh
+fpl bob remote --host pris --back "" -- cargo test \
+  -p mycelium-service-lease --test fleet_migration -- --nocapture
+```
 
 ## Non-goals
 

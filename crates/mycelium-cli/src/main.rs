@@ -26,6 +26,7 @@ mod pair;
 mod pair_iroh;
 mod pulse;
 mod release_source;
+mod reservation;
 mod setup;
 mod skills;
 mod ssh_access;
@@ -75,6 +76,7 @@ fn main() {
         Some("completions") => completions::command(&args[1..], USAGE),
         Some("ca") => ca::command(&args[1..]),
         Some("pulse") => rt_block(pulse::command(&args[1..])),
+        Some("reservation") => rt_block(reservation::command(&args[1..])),
         Some(other) => rt_block(run(other, &args[1..])),
         None => Ok(usage()),
     };
@@ -143,6 +145,8 @@ usage:
   mycelium pulse remove ID --write
   mycelium pulse toggle ID --write
   mycelium pulse runs [ID] [--limit N] [--json]
+  mycelium reservation status [--json]
+  mycelium reservation reconcile --write [--json]
   mycelium frontdoor install [--write|--dry-run] [--trust-cert] [--routes PATH] [--cert PATH --key PATH] [--frontdoor-bin PATH] [--forwarder-bin PATH] [--path MYCELIUM-HOME]
   mycelium frontdoor uninstall [--write|--dry-run]
   (the deprecated `mycelium gateway` alias still works)
