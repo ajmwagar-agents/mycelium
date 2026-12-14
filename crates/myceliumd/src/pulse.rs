@@ -83,10 +83,13 @@ pub enum SystemAction {
     PeerCertificate,
     /// Daily trust-anchor report. Never rotates automatically.
     CaCertificate,
+    /// Expire reservations and emit bounded migration/scale-down actions from
+    /// the durable reservation ledger. This is the only reservation timer.
+    ReservationReconcile,
 }
 
 /// System pulse config. User/desktop pulses are loaded beside this table.
-pub const SYSTEM_PULSES: [SystemPulse; 5] = [
+pub const SYSTEM_PULSES: [SystemPulse; 6] = [
     SystemPulse {
         id: "system.ssh-renewal-issuer",
         interval: Duration::from_secs(30),
@@ -98,6 +101,12 @@ pub const SYSTEM_PULSES: [SystemPulse; 5] = [
         interval: Duration::from_secs(30 * 60),
         action: SystemAction::SshRenewalCheck,
         startup: Startup::Immediate,
+    },
+    SystemPulse {
+        id: "system.reservation-reconcile",
+        interval: Duration::from_secs(5 * 60),
+        action: SystemAction::ReservationReconcile,
+        startup: Startup::Jittered,
     },
     SystemPulse {
         id: "system.gateway-certificate",
@@ -203,6 +212,10 @@ pub(crate) async fn list_all() -> PulseList {
                     }
                     SystemAction::CaCertificate => {
                         "report trust-anchor validity; CA rotation is a staged operation".to_owned()
+                    }
+                    SystemAction::ReservationReconcile => {
+                        "expire reservation leases and emit bounded drain/scale actions; never provisions paid capacity"
+                            .to_owned()
                     }
                 },
             })
@@ -368,6 +381,50 @@ impl Store {
         runs.truncate(limit.clamp(1, MAX_RUNS));
         runs
     }
+}
+
+async fn reconcile_reservation_pulse(id: &str) -> Result<(), AnyError> {
+    let at = now_ms();
+    let (outcome, detail) =
+        tokio::task::spawn_blocking(move || match crate::reservation::reconcile(at) {
+            Ok(report) if report.actions.is_empty() => (
+                "ok".to_owned(),
+                format!(
+                    "no actions; grants={} node_reservations={} state={}",
+                    report.grants, report.node_reservations, report.path
+                ),
+            ),
+            Ok(report) => (
+                "ok".to_owned(),
+                format!(
+                    "{} action(s): {}; grants={} node_reservations={} state={}",
+                    report.actions.len(),
+                    serde_json::to_string(&report.actions).unwrap_or_else(|_| "[]".into()),
+                    report.grants,
+                    report.node_reservations,
+                    report.path
+                ),
+            ),
+            Err(error) => ("failed".to_owned(), error),
+        })
+        .await?;
+    if outcome != "ok" {
+        eprintln!("myceliumd: pulse {id}: {detail}");
+    }
+    let run = PulseRun {
+        id: format!("{id}-{at}"),
+        pulse_id: id.to_owned(),
+        scheduled_at_ms: at,
+        fired_at_ms: at,
+        finished_at_ms: now_ms(),
+        outcome,
+        detail: truncate(detail),
+    };
+    store()
+        .lock()
+        .await
+        .record_run(run)
+        .map_err(|error| -> AnyError { std::io::Error::other(error).into() })
 }
 
 async fn check_certificate_pulse(
@@ -552,6 +609,7 @@ pub(crate) async fn run_system(mesh: Arc<Mesh>) {
                     )
                     .await
                 }
+                SystemAction::ReservationReconcile => reconcile_reservation_pulse(pulse.id).await,
             };
             if let Err(error) = result {
                 eprintln!("myceliumd: pulse {}: {error}", pulse.id);
@@ -743,6 +801,17 @@ mod tests {
                 pulse.id
             );
         }
+    }
+
+    #[test]
+    fn reservation_reconciliation_is_a_bounded_system_pulse() {
+        let pulse = SYSTEM_PULSES
+            .iter()
+            .find(|pulse| pulse.action == SystemAction::ReservationReconcile)
+            .expect("reservation reconciliation is scheduled");
+        assert_eq!(pulse.id, "system.reservation-reconcile");
+        assert_eq!(pulse.interval, Duration::from_secs(5 * 60));
+        assert_eq!(pulse.startup, Startup::Jittered);
     }
 
     #[test]

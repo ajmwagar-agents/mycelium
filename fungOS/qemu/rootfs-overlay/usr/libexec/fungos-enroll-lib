@@ -1,0 +1,240 @@
+#!/bin/sh
+# Shared helpers for the bounded fungOS test-only enrollment adapter.
+#
+# This file is sourced, never executed. It intentionally depends only on tools
+# present in the fungOS base image (coreutils, awk, grep, sed, mount, systemctl)
+# and on the Mycelium CLI already installed by the QEMU initramfs builder.
+
+fungos_log() {
+    printf '%s\n' "$*" >&2
+}
+
+# Read one KEY=VALUE record. Returns non-zero when the key is absent, so a
+# caller under `set -e` cannot silently treat a missing security input as empty.
+fungos_kv() {
+    awk -F= -v key="$2" '
+        $1 == key {
+            sub(/^[^=]*=/, "")
+            print
+            found = 1
+            exit
+        }
+        END { if (!found) exit 1 }
+    ' "$1"
+}
+
+fungos_sha256() {
+    sha256sum "$1" | awk '{ print $1 }'
+}
+
+# Decode the bounded hex payload inside a MYC1 claim. This is used only to
+# verify the claim's endpoint/name/kind before the claim is transmitted.
+fungos_hex_decode() {
+    hex=$1
+    [ $(( ${#hex} % 2 )) -eq 0 ] || return 1
+    out=
+    while [ -n "$hex" ]; do
+        pair=${hex%"${hex#??}"}
+        case "$pair" in *[!0-9a-fA-F]*) return 1 ;; esac
+        byte=$(printf '%d' "0x$pair") || return 1
+        out="$out$(printf "\\$(printf '%03o' "$byte")")"
+        hex=${hex#??}
+    done
+    printf '%s' "$out"
+}
+
+fungos_claim_field() {
+    claim=$1
+    field=$2
+    compact=$(tr -d '\n' < "$claim")
+    case "$compact" in
+        MYC1-?*) ;;
+        *) return 1 ;;
+    esac
+    decoded=$(fungos_hex_decode "${compact#MYC1-}") || return 1
+    printf '%s' "$decoded" | sed -n "s/.*\"$field\":\"\([^\"]*\)\".*/\1/p"
+}
+
+fungos_valid_peer_list() {
+    [ -z "$1" ] && return 0
+    case "$1" in
+        *[[:space:]]*) return 1 ;;
+    esac
+    return 0
+}
+
+# The instance identity is supplied by the virtual platform, not by the image
+# and not by kernel arguments. QEMU fw_cfg is preferred; SMBIOS product UUID is
+# the fallback used by the documented -uuid launch flag.
+fungos_instance_id() {
+    if [ -n "${FUNGOS_INSTANCE_ID_FILE:-}" ]; then
+        [ -r "$FUNGOS_INSTANCE_ID_FILE" ] || return 1
+        tr -d '[:space:]' < "$FUNGOS_INSTANCE_ID_FILE"
+        return 0
+    fi
+
+    for candidate in \
+        /sys/firmware/qemu_fw_cfg/by_name/opt/fungos/instance-id/raw \
+        /sys/class/dmi/id/product_uuid
+    do
+        if [ -r "$candidate" ]; then
+            tr -d '[:space:]' < "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+fungos_valid_instance_id() {
+    [ -n "$1" ] || return 1
+    [ "${#1}" -le 128 ] || return 1
+    case "$1" in
+        *[!A-Za-z0-9._:-]*) return 1 ;;
+        None|"Not Settable"|00000000-0000-0000-0000-000000000000) return 1 ;;
+    esac
+    return 0
+}
+
+fungos_valid_label() {
+    [ -n "$1" ] || return 1
+    [ "${#1}" -le 128 ] || return 1
+    case "$1" in
+        *[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+    return 0
+}
+
+fungos_valid_sha256() {
+    [ "${#1}" -eq 64 ] || return 1
+    case "$1" in
+        *[!0-9a-fA-F]*) return 1 ;;
+    esac
+    return 0
+}
+
+fungos_valid_authority() {
+    case "$1" in
+        http://?*|https://?*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *[[:space:]]*) return 1 ;;
+    esac
+    return 0
+}
+
+fungos_valid_claim_file() {
+    [ -f "$1" ] && [ -s "$1" ] || return 1
+    size=$(wc -c < "$1" | tr -d ' ')
+    [ "$size" -le 4096 ] || return 1
+    [ "$(head -c 5 "$1")" = "MYC1-" ] || return 1
+    # A claim is one bounded token. Reject embedded whitespace; a trailing
+    # newline is allowed and is trimmed by `mycelium setup`.
+    if tr -d '\n' < "$1" | grep -q '[[:space:]]'; then
+        return 1
+    fi
+    return 0
+}
+
+fungos_ca_pin_matches() {
+    [ -f "$1" ] || return 1
+    [ "$(fungos_sha256 "$1")" = "$2" ]
+}
+
+fungos_marker_matches() {
+    marker=$1
+    instance=$2
+    [ -f "$marker" ] || return 1
+    [ "$(fungos_kv "$marker" MODE 2>/dev/null || true)" = "test-only" ] || return 1
+    [ "$(fungos_kv "$marker" INSTANCE_ID 2>/dev/null || true)" = "$instance" ]
+}
+
+# Bounded HTTP/1.0 GET for the test authority preflight. The fungOS base image
+# has bash but no curl/wget/python; /dev/tcp is enough for a short public-CA
+# response. This is HTTP-only by design: the test harness uses private QEMU user
+# networking. Production must use HTTPS.
+fungos_http_get() {
+    url=$1
+    case "$url" in
+        http://?*) ;;
+        *) return 1 ;;
+    esac
+    rest=${url#http://}
+    case "$rest" in
+        */*) authority=${rest%%/*}; path=/${rest#*/} ;;
+        *) authority=$rest; path=/ ;;
+    esac
+    host=${authority%:*}
+    port=${authority##*:}
+    [ "$host" != "$authority" ] || port=80
+    [ -n "$host" ] || return 1
+    /bin/bash -c '
+        exec 3<>/dev/tcp/"$1"/"$2" || exit 1
+        printf "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n" "$3" "$1" >&3
+        cat <&3
+    ' fungos-http "$host" "$port" "$path"
+}
+
+fungos_http_status() {
+    head -n 1 "$1" | awk '{ print $2 }'
+}
+
+# Strip HTTP headers and normalize CRLF. The returned bytes are the response
+# body, preserving the PEM body's trailing newline.
+fungos_http_body() {
+    if [ "$#" -gt 0 ]; then
+        input=$1
+    else
+        input=/dev/stdin
+    fi
+    tr -d '\r' < "$input" | awk 'BEGIN { body = 0 } body { print } /^$/ { body = 1 }'
+}
+
+fungos_replace_peers() {
+    home=$1
+    peers=$2
+    env=$home/node.env
+    tmp=$env.fungos-new
+    awk -v peers="$peers" '
+        BEGIN { done = 0 }
+        /^MYCELIUM_PEERS=/ { print "MYCELIUM_PEERS=" peers; done = 1; next }
+        { print }
+        END { if (!done) print "MYCELIUM_PEERS=" peers }
+    ' "$env" > "$tmp"
+    mv "$tmp" "$env"
+    chmod 0600 "$env"
+}
+
+# Remove a *test* identity only. The marker is written before `mycelium setup`
+# and is instance-bound, so a production identity (or a copied disk from another
+# VM) can never be removed by this path.
+fungos_cleanup_partial() {
+    home=$1
+    state=$2
+    unit=$3
+    wants=$4
+    systemctl=$5
+    staging=$6
+
+    [ -n "$home" ] && [ "$home" != "/" ] || return 1
+    [ -n "$state" ] && [ "$state" != "/" ] || return 1
+
+    current=$(fungos_instance_id) || return 1
+    fungos_valid_instance_id "$current" || return 1
+    fungos_marker_matches "$state/test-mode" "$current" || {
+        fungos_log "refusing cleanup: test marker is absent or bound to another instance"
+        return 1
+    }
+
+    "$systemctl" disable --now mycelium.service >/dev/null 2>&1 || true
+    rm -f "$unit" "$wants"
+    "$systemctl" daemon-reload >/dev/null 2>&1 || true
+    # StateDirectory may make $home a mount point in this service's namespace.
+    # Remove its contents rather than the mount point itself.
+    if [ -d "$home" ]; then
+        find "$home" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    fi
+    rm -rf "$state"
+    rm -f "$staging/claim" "$staging/enrollment.env" "$staging/ca.pem" "$staging/first-contact.env"
+    return 0
+}

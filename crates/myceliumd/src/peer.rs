@@ -961,6 +961,26 @@ impl Mesh {
         }
     }
 
+    /// A bounded bridge until portable fleet-identity tombstones are wired in:
+    /// a signed access revocation whose principal is the peer's node id is the
+    /// fleet tombstone. It is signed, gossiped, persisted with observations and
+    /// checked before a peer stream is retained.
+    pub async fn peer_is_revoked(&self, node_id: &str) -> bool {
+        let at = now();
+        self.access_view(at)
+            .await
+            .revocations
+            .iter()
+            .any(|record| match &record.statement {
+                AccessStatement::Revoke {
+                    principal: Some(principal),
+                    revoked_at,
+                    ..
+                } => *revoked_at <= at && principal == node_id,
+                _ => false,
+            })
+    }
+
     pub async fn publish_access(
         &self,
         statement_path: &Path,
@@ -1486,6 +1506,14 @@ impl Mesh {
         let mut tcp_registration = None;
         let mut read_deadline = tokio::time::Instant::now() + PEER_IDLE_TIMEOUT;
         loop {
+            // Existing sessions are invalidated on the next scheduling tick
+            // after a signed tombstone converges; callers accept eventual
+            // convergence rather than claiming instantaneous global revocation.
+            if let Some(peer) = remote_identity.as_deref() {
+                if self.peer_is_revoked(peer).await {
+                    return Err("peer identity revoked by signed fleet tombstone".into());
+                }
+            }
             tokio::select! {
                 result = outbox.drain(&mut writer), if !outbox.is_empty() => result?,
                 _ = tokio::time::sleep_until(read_deadline) => {

@@ -55,37 +55,86 @@ the applied file remains byte-identical to the reviewed plan.
 5. Retain or explicitly remove the qcow2, serial log, plan, observation, and
    Genesis state. They are evidence and are not deleted automatically.
 
-## One-time peer enrollment
+## Bounded test-only peer enrollment
+
+The bounded adapter is documented in
+[ADR-2026-12-06-test-only-enrollment.md](ADR-2026-12-06-test-only-enrollment.md).
+It is QEMU-only and test-only. It reuses the existing Mycelium peer invitation
+and `mycelium setup` path; no second CA, IdP, identity registry, or control
+plane is introduced.
 
 Build Mycelium on the Linux host for `x86_64-unknown-linux-musl`. Verify it
 executes inside the Debian root filesystem before passing its absolute path as
 `MYCELIUM_BINARY` to `build-initramfs.sh`. A binary linked to the host's newer
 glibc may boot successfully into Linux but fail before starting enrollment.
 
-Issue a peer pairing claim with a reachable authority and mesh seed. Store the
-printed claim outside the repository in a mode-0600 file, then run:
+Issue a short-lived, single-use peer invitation with a reachable authority and
+mesh seed. Store the printed claim outside the repository in a mode-0600 file.
+Then bind that claim to one QEMU instance and pin the authority CA:
 
 ```sh
-./scripts/build-claim-envelope.sh /secure/claim /secure/claim-envelope.img
+./scripts/build-enrollment-envelope.sh \
+  --claim /secure/claim \
+  --output /secure/muse-install-test.img \
+  --instance-id 11111111-2222-3333-4444-555555555555 \
+  --authority http://192.0.2.1:8788 \
+  --ca /secure/test-enrollment-ca/ca.pem \
+  --peer-name muse-install-test-01 --site beachhead \
+  --peers <real-seed>:7443
 ```
 
-Delete the plaintext file after creating the image. Attach the image to the
-guest using a read-only raw VirtIO disk. Its filesystem label is
-`FUNGOS_CLAIM`. The guest copies the claim into mode-0600 tmpfs, unmounts the
-disk, and calls `mycelium setup --claim-file` with `--system-service` and
-`--path /var/lib/mycelium`. The joining guest generates its private key locally.
-Successful setup removes the tmpfs claim and starts the system Mycelium service.
+Delete the plaintext claim after creating the image. Attach the image to the
+guest as a read-only raw VirtIO disk and launch QEMU with the same instance id:
+
+```console
+-drive if=virtio,format=raw,readonly=on,file=/secure/muse-install-test.img
+-uuid 11111111-2222-3333-4444-555555555555
+```
+
+The guest mounts the envelope read-only, verifies schema, instance id, claim
+digest, expiry and the pinned public `ca.pem`, stages the claim into mode-0600
+tmpfs, and unmounts the envelope. `fungos-enroll-test` then fetches
+`<AUTHORITY>/v1/enrollment/ca`, verifies that CA against `CA_SHA256` **before**
+transmitting anything, and only then invokes:
+
+```sh
+mycelium setup --claim-file /run/fungos-first-contact/claim \
+  --path /var/lib/mycelium --system-service --no-local-frontdoor
+```
+
+The guest generates its private key locally; the authority only signs the CSR.
+The invitation uses a blackhole seed. After the installed CA pin is verified,
+the adapter writes the real `PEERS`, restarts the service, writes a receipt, and
+removes the staged claim. A failure removes only the instance-bound test
+identity it created.
+
+The canonical `mycelium pair` listener does not expose the preflight endpoint
+today. The `muse-fleet` harness proxy implements the contract for the real guest
+test; production remains blocked until the pairing gateway or `mycelium setup`
+implements an equivalent pre-transmit CA check.
 
 For this experiment, use a second QEMU user-mode NIC to reach the LAN pairing
 authority. Keep the PXE NIC on the isolated bridge. No physical interface is
 attached to that bridge.
 
-Check the first-contact output in the serial log and verify the new peer from
-the seed. Enrollment success is separate from `FUNGOS_QEMU_BOOT_OK`. Detach and
-delete the envelope image once enrollment is verified. Treat the image as a
-secret until it is deleted, including after a failed boot. Peer state currently
-lives in the RAM root filesystem; disk installation and reboot persistence are
-subsequent steps.
+Success is the serial line `FUNGOS_ENROLLMENT_OK peer=... instance=...
+ca_sha256=...`; enrollment success is separate from `FUNGOS_QEMU_BOOT_OK`.
+Detach and delete the envelope image once enrollment is verified. Treat the
+image as a secret until it is deleted, including after a failed boot.
+
+Local test cleanup and revocation receipt:
+
+```sh
+/usr/libexec/fungos-enrollment-cleanup --revoke "test complete"
+```
+
+This removes the local test identity only. It is **not** a network peer
+revocation. Destroy the ephemeral test enrollment CA and remove the node from
+test seeds/access, or wait for `mycelium-pdnh` peer revocation.
+
+The legacy `scripts/build-claim-envelope.sh` and claim-only media are retained
+only for the historical evidence in `FIRST_BOOT.md`; the new mount adapter
+refuses media without `enrollment.env`.
 
 ## TV console streaming on Agora-One
 

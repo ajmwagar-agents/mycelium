@@ -3,13 +3,11 @@ set -eu
 
 environment=$1
 grep -qx 'PROFILE=fungos-qemu' "$environment" || {
-  echo "unexpected fungOS first-contact profile" >&2
-  exit 1
+    echo "unexpected fungOS first-contact profile" >&2
+    exit 1
 }
 
-# The envelope service staged the claim in tmpfs and unmounted its transport.
-
-exec /usr/local/bin/mycelium setup \
-  --claim-file /run/fungos-first-contact/claim \
-  --path /var/lib/mycelium \
-  --system-service
+# The envelope service staged a bounded test-only claim in tmpfs, validated its
+# instance binding and digest, and unmounted the read-only envelope. The adapter
+# owns the Mycelium invocation, CA pin check, receipt and partial cleanup.
+exec /usr/libexec/fungos-enroll-test "$environment"

@@ -1,0 +1,6 @@
+# Apply inside the existing [server.prom] route on Batty. Keep the existing
+# certificate and backend; only make the authorization scope explicit.
+[server.prom.location.auth]
+type = "vouch"
+vouch_url = "http://192.168.1.40:4000/vouch?scope=mcp:read"
+login_url = "https://sso.fpl.dev/login"

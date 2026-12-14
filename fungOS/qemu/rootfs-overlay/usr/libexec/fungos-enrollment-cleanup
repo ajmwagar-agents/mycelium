@@ -1,0 +1,67 @@
+#!/bin/sh
+# Test-only cleanup and local revocation receipt for a QEMU enrollment.
+#
+# This removes a *test* identity created by fungos-enroll-test. It does not
+# revoke the CA-signed peer certificate on other peers: Mycelium does not yet
+# implement per-peer certificate revocation. Destroy the ephemeral test
+# enrollment CA and remove the node from test seeds/access after using this, or
+# wait for the peer-revocation slice tracked as mycelium-pdnh.
+set -eu
+
+. "${FUNGOS_ENROLL_LIB:-/usr/libexec/fungos-enroll-lib}"
+
+home=${FUNGOS_MYCELIUM_HOME:-/var/lib/mycelium}
+state=${FUNGOS_ENROLLMENT_STATE:-/var/lib/fungos/enrollment}
+unit=${FUNGOS_SERVICE_UNIT:-/etc/systemd/system/mycelium.service}
+wants=${FUNGOS_SERVICE_WANTS:-/etc/systemd/system/multi-user.target.wants/mycelium.service}
+systemctl=${FUNGOS_SYSTEMCTL:-systemctl}
+staging=${FUNGOS_ENROLLMENT_STAGING:-/run/fungos-first-contact}
+
+usage() {
+    echo "usage: fungos-enrollment-cleanup --status | --revoke [REASON] | --purge" >&2
+    exit 2
+}
+
+action=${1:-}
+[ -n "$action" ] || usage
+case "$action" in
+    --status)
+        if [ -r "$state/receipt.env" ]; then
+            cat "$state/receipt.env"
+            exit 0
+        fi
+        echo "no fungOS test enrollment receipt at $state" >&2
+        exit 1
+        ;;
+    --revoke|--purge)
+        reason=${2:-test complete}
+        reason=$(printf '%s' "$reason" | tr '\n' ' ' | cut -c1-160)
+        current=$(fungos_instance_id) || {
+            echo "fungOS instance id is unavailable; refusing cleanup" >&2
+            exit 1
+        }
+        fungos_valid_instance_id "$current" || {
+            echo "fungOS instance id is not usable: $current" >&2
+            exit 1
+        }
+        fungos_cleanup_partial \
+            "$home" "$state" "$unit" "$wants" "$systemctl" "$staging"
+
+        revoked="$(dirname "$state")/enrollment-revoked.env"
+        mkdir -p "$(dirname "$revoked")"
+        cat > "$revoked" <<EOF
+SCHEMA=1
+MODE=test-only
+INSTANCE_ID=$current
+REVOKED_AT=$(date +%s)
+REASON=$reason
+EOF
+        chmod 0600 "$revoked"
+        echo "FUNGOS_ENROLLMENT_REVOKED instance=$current"
+        echo "local test identity removed; this is not a network peer revocation"
+        exit 0
+        ;;
+    *)
+        usage
+        ;;
+esac

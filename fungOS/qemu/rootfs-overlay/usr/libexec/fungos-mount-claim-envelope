@@ -1,19 +1,126 @@
 #!/bin/sh
+# Mount the read-only test-only enrollment envelope and stage its secret into
+# tmpfs. All validation happens before the claim is copied out of the envelope:
+# schema, mode, instance binding, claim digest and expiry. The envelope itself
+# never becomes writable and is unmounted by the EXIT trap.
 set -eu
 
+. "${FUNGOS_ENROLL_LIB:-/usr/libexec/fungos-enroll-lib}"
+
 mountpoint=/run/fungos-claim
-staging=/run/fungos-first-contact
+staging=${FUNGOS_ENROLLMENT_STAGING:-/run/fungos-first-contact}
 attempts=0
 while [ ! -b /dev/disk/by-label/FUNGOS_CLAIM ]; do
-  attempts=$((attempts + 1))
-  [ "$attempts" -lt 10 ] || { echo "fungOS claim disk missing" >&2; exit 1; }
-  sleep 1
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 10 ] || {
+        echo "fungOS enrollment envelope disk is missing" >&2
+        exit 1
+    }
+    sleep 1
 done
+
 mkdir -p "$mountpoint"
 mount -o ro,nodev,nosuid,noexec /dev/disk/by-label/FUNGOS_CLAIM "$mountpoint"
-trap 'umount "$mountpoint"' EXIT
-test -r "$mountpoint/claim"
-test -r "$mountpoint/first-contact.env"
+trap 'umount "$mountpoint"' EXIT HUP INT TERM
+
+metadata=$mountpoint/enrollment.env
+claim=$mountpoint/claim
+[ -r "$metadata" ] || {
+    echo "fungOS enrollment envelope has no enrollment.env; refusing legacy claim-only media" >&2
+    exit 1
+}
+fungos_valid_claim_file "$claim" || {
+    echo "fungOS enrollment envelope has no bounded MYC1 claim" >&2
+    exit 1
+}
+
+[ "$(fungos_kv "$metadata" SCHEMA)" = "2" ] || {
+    echo "unsupported fungOS enrollment envelope schema" >&2
+    exit 1
+}
+[ "$(fungos_kv "$metadata" MODE)" = "test-only" ] || {
+    echo "refusing non-test fungOS enrollment envelope" >&2
+    exit 1
+}
+
+instance=$(fungos_kv "$metadata" INSTANCE_ID) || {
+    echo "fungOS enrollment envelope has no INSTANCE_ID" >&2
+    exit 1
+}
+fungos_valid_instance_id "$instance" || {
+    echo "invalid fungOS enrollment instance id" >&2
+    exit 1
+}
+current=$(fungos_instance_id) || {
+    echo "fungOS instance id is unavailable; refusing unbound enrollment envelope" >&2
+    exit 1
+}
+[ "$instance" = "$current" ] || {
+    echo "fungOS enrollment envelope instance mismatch: envelope=$instance host=$current" >&2
+    exit 1
+}
+
+claim_sha=$(fungos_kv "$metadata" CLAIM_SHA256) || {
+    echo "fungOS enrollment envelope has no CLAIM_SHA256" >&2
+    exit 1
+}
+fungos_valid_sha256 "$claim_sha" || {
+    echo "invalid CLAIM_SHA256 in fungOS enrollment envelope" >&2
+    exit 1
+}
+[ "$(fungos_sha256 "$claim")" = "$claim_sha" ] || {
+    echo "fungOS enrollment claim does not match CLAIM_SHA256" >&2
+    exit 1
+}
+
+ca_sha=$(fungos_kv "$metadata" CA_SHA256) || {
+    echo "fungOS enrollment envelope has no CA_SHA256" >&2
+    exit 1
+}
+fungos_valid_sha256 "$ca_sha" || {
+    echo "invalid CA_SHA256 in fungOS enrollment envelope" >&2
+    exit 1
+}
+[ -r "$mountpoint/ca.pem" ] || {
+    echo "fungOS enrollment envelope has no pinned ca.pem" >&2
+    exit 1
+}
+fungos_ca_pin_matches "$mountpoint/ca.pem" "$ca_sha" || {
+    echo "fungOS enrollment envelope ca.pem does not match CA_SHA256" >&2
+    exit 1
+}
+
+peers=$(fungos_kv "$metadata" PEERS 2>/dev/null || true)
+fungos_valid_peer_list "$peers" || {
+    echo "unsafe PEERS value in fungOS enrollment envelope" >&2
+    exit 1
+}
+
+expires_at=$(fungos_kv "$metadata" EXPIRES_AT) || {
+    echo "fungOS enrollment envelope has no EXPIRES_AT" >&2
+    exit 1
+}
+case "$expires_at" in
+    ''|*[!0-9]*)
+        echo "invalid EXPIRES_AT in fungOS enrollment envelope" >&2
+        exit 1
+        ;;
+esac
+now=$(date +%s)
+[ "$expires_at" -gt "$now" ] || {
+    echo "fungOS enrollment envelope expired at $expires_at (now $now)" >&2
+    exit 1
+}
+
+rm -rf "$staging"
 mkdir -p "$staging"
-install -m 0600 "$mountpoint/claim" "$staging/claim"
-install -m 0600 "$mountpoint/first-contact.env" "$staging/first-contact.env"
+chmod 0700 "$staging"
+install -m 0600 "$claim" "$staging/claim"
+install -m 0600 "$metadata" "$staging/enrollment.env"
+install -m 0644 "$mountpoint/ca.pem" "$staging/ca.pem"
+if [ -r "$mountpoint/first-contact.env" ]; then
+    install -m 0600 "$mountpoint/first-contact.env" "$staging/first-contact.env"
+else
+    printf 'PROFILE=fungos-qemu\n' > "$staging/first-contact.env"
+    chmod 0600 "$staging/first-contact.env"
+fi

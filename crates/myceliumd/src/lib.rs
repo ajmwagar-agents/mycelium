@@ -33,6 +33,7 @@ pub mod node_profile;
 pub mod protocol;
 #[cfg(feature = "iroh-sync")]
 pub mod proxy;
+pub mod reservation;
 pub mod resources;
 pub mod rpc;
 pub mod runtime_access;

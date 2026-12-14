@@ -25,3 +25,22 @@ scratch directory created for the experiment.
 The checked-in `lease-dnsmasq.conf` is intentionally lease-only and may be
 used only on the isolated `genesis0` bridge. The Genesis-rendered second
 configuration remains ProxyDHCP-only and machine-scoped.
+
+## Bounded test-only enrollment
+
+[ADR-2026-12-06-test-only-enrollment.md](ADR-2026-12-06-test-only-enrollment.md)
+defines the fleet provisioning boundary and the only implemented path: a QEMU
+test-only enrollment adapter that reuses Mycelium peer invitations and
+`mycelium setup`. It binds a short-lived single-use claim to a QEMU instance,
+pins the authority and enrollment CA, never puts a credential in the image or
+kernel arguments, removes partial test identity on failure, and records the
+limits of local revocation. PXE/iPXE, Boat, Shroud and Linux simulated-mobile
+adapters are documented design work, not delivered enrollment paths.
+
+```sh
+./scripts/check.sh
+```
+
+`check.sh` runs the shell validation and `tests/enrollment-envelope.sh` when
+`mkfs.ext4` and `debugfs` are available. The test needs no root, QEMU, live
+authority, or real claim.

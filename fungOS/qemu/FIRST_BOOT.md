@@ -1,5 +1,11 @@
 # First fungOS Genesis boot evidence
 
+> Historical evidence. The claim-only envelope described below is superseded
+> by the bounded, instance-bound adapter in
+> [ADR-2026-12-06-test-only-enrollment.md](ADR-2026-12-06-test-only-enrollment.md).
+> The new mount adapter refuses claim-only media without `enrollment.env`; the
+> old `build-claim-envelope.sh` is retained only to reproduce this record.
+
 Date: 2026-10-04 (America/Los_Angeles)
 Executor: Agora-One, QEMU/KVM 10.2.1, OVMF UEFI
 Guest identity: `fungos-qemu-01`, `52:54:00:12:34:56`

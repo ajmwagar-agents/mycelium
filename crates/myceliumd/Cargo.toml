@@ -31,6 +31,7 @@ mycelium-driver-redfish.workspace = true
 mycelium-driver-snmp.workspace = true
 mycelium-driver-unifi.workspace = true
 mycelium-plugins-lua.workspace = true
+mycelium-service-lease = { path = "../mycelium-service-lease" }
 mycelium-peer-protocol.workspace = true
 fpl-resource-observation.workspace = true
 async-trait.workspace = true

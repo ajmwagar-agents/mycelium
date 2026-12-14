@@ -1,0 +1,371 @@
+#!/bin/sh
+# Bounded, test-only first-boot enrollment for the QEMU fungOS profile.
+#
+# It reuses Mycelium's existing peer invitation and `mycelium setup` interface:
+# the guest generates its own key, the authority signs a CSR, and the one-use
+# claim is consumed by the authority. This adapter adds the pieces the generic
+# claim-file path cannot express by itself:
+#
+#   * a read-only VirtIO envelope is the only carrier for the claim;
+#   * the envelope is bound to a virtual-platform instance id;
+#   * the pairing authority and the enrollment CA are pinned;
+#   * no claim or certificate is baked into the image or kernel arguments;
+#   * partial test identity is removed on failure;
+#   * a local receipt makes the successful path idempotent.
+#
+# It is not a production enrollment path. Peer certificate revocation is not yet
+# implemented in Mycelium; see fungos-enrollment-cleanup and the ADR.
+
+set -eu
+
+. "${FUNGOS_ENROLL_LIB:-/usr/libexec/fungos-enroll-lib}"
+
+environment=${1:-}
+[ -r "$environment" ] || {
+    echo "fungOS enrollment environment is not readable" >&2
+    exit 1
+}
+
+staging=${FUNGOS_ENROLLMENT_STAGING:-/run/fungos-first-contact}
+enrollment=$staging/enrollment.env
+claim=$staging/claim
+ca_file=$staging/ca.pem
+home=${FUNGOS_MYCELIUM_HOME:-/var/lib/mycelium}
+state=${FUNGOS_ENROLLMENT_STATE:-/var/lib/fungos/enrollment}
+unit=${FUNGOS_SERVICE_UNIT:-/etc/systemd/system/mycelium.service}
+wants=${FUNGOS_SERVICE_WANTS:-/etc/systemd/system/multi-user.target.wants/mycelium.service}
+systemctl=${FUNGOS_SYSTEMCTL:-systemctl}
+mycelium=${MYCELIUM_BIN:-/usr/local/bin/mycelium}
+require_service=${FUNGOS_REQUIRE_SERVICE:-1}
+preflight_response=
+preflight_body=
+preflight_ca=
+
+on_exit() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    [ -z "$preflight_response" ] || rm -f "$preflight_response"
+    [ -z "$preflight_body" ] || rm -f "$preflight_body"
+    [ -z "$preflight_ca" ] || rm -f "$preflight_ca"
+    if [ "$status" -ne 0 ]; then
+        if [ -f "$state/test-mode" ]; then
+            fungos_cleanup_partial \
+                "$home" "$state" "$unit" "$wants" "$systemctl" "$staging" || true
+        else
+            rm -f "$staging/claim" "$staging/enrollment.env" "$staging/ca.pem" "$staging/first-contact.env"
+        fi
+    fi
+    exit "$status"
+}
+trap on_exit EXIT HUP INT TERM
+
+[ -r "$enrollment" ] || {
+    echo "fungOS enrollment metadata is missing: $enrollment" >&2
+    exit 1
+}
+fungos_valid_claim_file "$claim" || {
+    echo "fungOS enrollment claim is missing or not a bounded MYC1 claim" >&2
+    exit 1
+}
+
+schema=$(fungos_kv "$enrollment" SCHEMA) || {
+    echo "fungOS enrollment metadata has no SCHEMA" >&2
+    exit 1
+}
+mode=$(fungos_kv "$enrollment" MODE) || {
+    echo "fungOS enrollment metadata has no MODE" >&2
+    exit 1
+}
+[ "$schema" = "2" ] || {
+    echo "unsupported fungOS enrollment schema: $schema" >&2
+    exit 1
+}
+[ "$mode" = "test-only" ] || {
+    echo "refusing non-test fungOS enrollment mode: $mode" >&2
+    exit 1
+}
+
+profile=$(fungos_kv "$environment" PROFILE 2>/dev/null || true)
+if [ -z "$profile" ]; then
+    profile=$(fungos_kv "$enrollment" PROFILE) || {
+        echo "fungOS enrollment metadata has no PROFILE" >&2
+        exit 1
+    }
+fi
+[ "$profile" = "fungos-qemu" ] || {
+    echo "unexpected fungOS first-contact profile: $profile" >&2
+    exit 1
+}
+
+peer_name=$(fungos_kv "$enrollment" PEER_NAME) || {
+    echo "fungOS enrollment metadata has no PEER_NAME" >&2
+    exit 1
+}
+site=$(fungos_kv "$enrollment" SITE) || {
+    echo "fungOS enrollment metadata has no SITE" >&2
+    exit 1
+}
+instance_id=$(fungos_kv "$enrollment" INSTANCE_ID) || {
+    echo "fungOS enrollment metadata has no INSTANCE_ID" >&2
+    exit 1
+}
+authority=$(fungos_kv "$enrollment" AUTHORITY) || {
+    echo "fungOS enrollment metadata has no AUTHORITY" >&2
+    exit 1
+}
+ca_sha256=$(fungos_kv "$enrollment" CA_SHA256) || {
+    echo "fungOS enrollment metadata has no CA_SHA256" >&2
+    exit 1
+}
+claim_sha256=$(fungos_kv "$enrollment" CLAIM_SHA256) || {
+    echo "fungOS enrollment metadata has no CLAIM_SHA256" >&2
+    exit 1
+}
+expires_at=$(fungos_kv "$enrollment" EXPIRES_AT) || {
+    echo "fungOS enrollment metadata has no EXPIRES_AT" >&2
+    exit 1
+}
+
+fungos_valid_label "$peer_name" || {
+    echo "unsafe fungOS peer name: $peer_name" >&2
+    exit 1
+}
+fungos_valid_label "$site" || {
+    echo "unsafe fungOS site: $site" >&2
+    exit 1
+}
+fungos_valid_instance_id "$instance_id" || {
+    echo "invalid fungOS instance id: $instance_id" >&2
+    exit 1
+}
+fungos_valid_authority "$authority" || {
+    echo "invalid fungOS enrollment authority: $authority" >&2
+    exit 1
+}
+fungos_valid_sha256 "$ca_sha256" || {
+    echo "invalid fungOS CA pin" >&2
+    exit 1
+}
+fungos_valid_sha256 "$claim_sha256" || {
+    echo "invalid fungOS claim pin" >&2
+    exit 1
+}
+case "$expires_at" in
+    ''|*[!0-9]*)
+        echo "invalid fungOS enrollment expiry: $expires_at" >&2
+        exit 1
+        ;;
+esac
+now=$(date +%s)
+[ "$expires_at" -gt "$now" ] || {
+    echo "fungOS enrollment envelope expired at $expires_at (now $now)" >&2
+    exit 1
+}
+
+current_instance=$(fungos_instance_id) || {
+    echo "fungOS instance id is unavailable; refusing unbound enrollment" >&2
+    exit 1
+}
+fungos_valid_instance_id "$current_instance" || {
+    echo "fungOS instance id is not usable: $current_instance" >&2
+    exit 1
+}
+[ "$current_instance" = "$instance_id" ] || {
+    echo "fungOS instance mismatch: envelope=$instance_id host=$current_instance" >&2
+    exit 1
+}
+
+[ "$(fungos_sha256 "$claim")" = "$claim_sha256" ] || {
+    echo "fungOS claim does not match the pinned claim digest" >&2
+    exit 1
+}
+
+# Verify the trusted-channel CA pin before any claim/CSR is transmitted.
+[ -r "$ca_file" ] || {
+    echo "fungOS enrollment envelope has no pinned ca.pem" >&2
+    exit 1
+}
+fungos_ca_pin_matches "$ca_file" "$ca_sha256" || {
+    echo "fungOS envelope ca.pem does not match CA_SHA256" >&2
+    exit 1
+}
+
+# The adapter is idempotent only for the same claim and instance. It never
+# replaces an identity it did not create.
+if [ -e "$home/pki/node.pem" ]; then
+    receipt=$state/receipt.env
+    if [ -r "$receipt" ] \
+        && [ "$(fungos_kv "$receipt" CLAIM_SHA256 2>/dev/null || true)" = "$claim_sha256" ] \
+        && [ "$(fungos_kv "$receipt" INSTANCE_ID 2>/dev/null || true)" = "$instance_id" ]; then
+        rm -f "$claim" "$enrollment" "$environment"
+        echo "FUNGOS_ENROLLMENT_OK peer=$peer_name instance=$instance_id already-enrolled"
+        trap - EXIT HUP INT TERM
+        exit 0
+    fi
+    rm -f "$claim" "$enrollment"
+    echo "refusing to replace existing identity at $home; run fungos-enrollment-cleanup --revoke for a test identity" >&2
+    # Never let the failure trap remove an identity this adapter did not create.
+    trap - EXIT HUP INT TERM
+    exit 1
+fi
+
+claim_endpoint=$(fungos_claim_field "$claim" endpoint) || {
+    echo "fungOS claim has no endpoint" >&2
+    exit 1
+}
+claim_name=$(fungos_claim_field "$claim" name) || {
+    echo "fungOS claim has no name" >&2
+    exit 1
+}
+claim_kind=$(fungos_claim_field "$claim" kind) || {
+    echo "fungOS claim has no kind" >&2
+    exit 1
+}
+[ "$claim_endpoint" = "$authority" ] || {
+    echo "fungOS claim endpoint does not match the pinned authority" >&2
+    exit 1
+}
+[ "$claim_name" = "$peer_name" ] || {
+    echo "fungOS claim name does not match the expected peer name" >&2
+    exit 1
+}
+[ "$claim_kind" = "peer" ] || {
+    echo "fungOS claim is not a peer invitation" >&2
+    exit 1
+}
+
+# The canonical pairing listener does not expose a CA preflight endpoint yet.
+# This bounded contract requires it from the authority (the test harness proxy
+# implements it over the real Mycelium redeem listener). The CA is verified
+# BEFORE `mycelium setup` sends the claim and CSR.
+preflight_url=${authority%/}/v1/enrollment/ca
+preflight_response=$(mktemp)
+if ! fungos_http_get "$preflight_url" > "$preflight_response"; then
+    echo "fungOS CA preflight failed before claim transmission: $preflight_url" >&2
+    exit 1
+fi
+preflight_status=$(fungos_http_status "$preflight_response" 2>/dev/null || true)
+[ "$preflight_status" = "200" ] || {
+    echo "fungOS CA preflight returned HTTP $preflight_status before claim transmission" >&2
+    exit 1
+}
+preflight_body=$(mktemp)
+fungos_http_body "$preflight_response" > "$preflight_body"
+fungos_ca_pin_matches "$preflight_body" "$ca_sha256" || {
+    echo "FUNGOS_ENROLLMENT_BLOCKED reason=authority-ca-mismatch" >&2
+    echo "fungOS authority CA does not match the pinned issuer; claim not transmitted" >&2
+    exit 1
+}
+preflight_ca=$(mktemp)
+cp "$preflight_body" "$preflight_ca"
+chmod 0600 "$preflight_ca"
+echo "FUNGOS_ENROLLMENT_PREFLIGHT_OK ca_sha256=$ca_sha256"
+
+[ -x "$mycelium" ] || {
+    echo "fungOS Mycelium CLI is not executable: $mycelium" >&2
+    exit 1
+}
+
+mkdir -p "$state"
+chmod 0700 "$state"
+umask 077
+cat > "$state/test-mode" <<EOF
+SCHEMA=2
+MODE=test-only
+INSTANCE_ID=$instance_id
+CLAIM_SHA256=$claim_sha256
+PEER_NAME=$peer_name
+SITE=$site
+EOF
+chmod 0600 "$state/test-mode"
+
+echo "FUNGOS_ENROLLMENT_TRANSMIT claim_sha256=$claim_sha256 peer=$peer_name"
+if ! "$mycelium" setup \
+    --claim-file "$claim" \
+    --path "$home" \
+    --system-service \
+    --no-local-frontdoor
+then
+    echo "mycelium setup failed for $peer_name" >&2
+    exit 1
+fi
+
+[ -s "$home/pki/ca.pem" ] || {
+    echo "enrollment completed without a mesh CA" >&2
+    exit 1
+}
+[ -s "$home/pki/node.pem" ] || {
+    echo "enrollment completed without a peer certificate" >&2
+    exit 1
+}
+[ -s "$home/pki/node-key.pem" ] || {
+    echo "enrollment completed without a private key" >&2
+    exit 1
+}
+
+fungos_ca_pin_matches "$home/pki/ca.pem" "$ca_sha256" || {
+    echo "enrollment CA does not match the pinned issuer" >&2
+    exit 1
+}
+
+key_mode=$(stat -c '%a' "$home/pki/node-key.pem" 2>/dev/null || true)
+[ "$key_mode" = "600" ] || {
+    echo "private key mode is $key_mode, expected 600" >&2
+    exit 1
+}
+
+# The invitation carried a blackhole seed so the service could become locally
+# ready without joining the fleet. Only now, after the issuer pin is verified,
+# replace it with the real fleet seed list and restart into membership.
+real_peers=$(fungos_kv "$enrollment" PEERS 2>/dev/null || true)
+fungos_valid_peer_list "$real_peers" || {
+    echo "unsafe PEERS value in fungOS enrollment metadata" >&2
+    exit 1
+}
+fungos_replace_peers "$home" "$real_peers"
+"$systemctl" restart mycelium.service || {
+    echo "failed to restart mycelium.service after CA verification" >&2
+    exit 1
+}
+
+if [ "$require_service" = "1" ]; then
+    attempts=0
+    while ! "$systemctl" is-active --quiet mycelium.service; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 30 ] || {
+            echo "mycelium.service is not active after CA-verified peer activation" >&2
+            exit 1
+        }
+        sleep 1
+    done
+fi
+
+node_cert_sha256=$(fungos_sha256 "$home/pki/node.pem")
+enrolled_at=$(date +%s)
+cat > "$state/receipt.env" <<EOF
+SCHEMA=1
+MODE=test-only
+PEER_NAME=$peer_name
+SITE=$site
+INSTANCE_ID=$instance_id
+AUTHORITY=$authority
+CLAIM_SHA256=$claim_sha256
+CA_SHA256=$ca_sha256
+PREFLIGHT=pass
+PEERS=$real_peers
+NODE_CERT_SHA256=$node_cert_sha256
+ENROLLED_AT=$enrolled_at
+EOF
+chmod 0600 "$state/receipt.env"
+
+cat > "$state/receipt.json" <<EOF
+{"schema":1,"mode":"test-only","peer_name":"$peer_name","site":"$site","instance_id":"$instance_id","authority":"$authority","claim_sha256":"$claim_sha256","ca_sha256":"$ca_sha256","preflight":"pass","peers":"$real_peers","node_cert_sha256":"$node_cert_sha256","enrolled_at":$enrolled_at}
+EOF
+chmod 0600 "$state/receipt.json"
+
+rm -f "$claim" "$enrollment" "$ca_file" "$environment" "$preflight_response" "$preflight_body" "$preflight_ca"
+rmdir "$staging" 2>/dev/null || true
+
+echo "FUNGOS_ENROLLMENT_OK peer=$peer_name instance=$instance_id ca_sha256=$ca_sha256 preflight=pass"
+trap - EXIT HUP INT TERM
+exit 0

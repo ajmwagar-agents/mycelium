@@ -9,11 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Error, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fpl_resource_observation::{
     Confidence, Provenance, Service, ServiceCatalog, ServiceId, ServiceObservation, SCHEMA_VERSION,
 };
+
+pub mod drain;
+pub mod placement;
+pub mod reservation;
 
 /// The provider string the daemon trusts for an application-owned lease. A
 /// lease that names another provider is ignored rather than guessed at.
@@ -430,17 +434,19 @@ impl Publisher {
     /// Replace this node's entry for this kind, keeping every other entry.
     pub fn publish(&self, lease: &Lease) -> Result<ServiceId, Error> {
         lease.validate()?;
-        let now = unix_now();
-        let ours = lease.observation(&self.node_id, now);
-        let service_id = ours.service_id.clone();
-        let mut catalog = self.read()?;
-        catalog.observations.retain(|existing| {
-            existing.provenance.observer != self.node_id || existing.service_id != service_id
-        });
-        catalog.observations.push(ours);
-        catalog.normalize();
-        self.write(&catalog)?;
-        Ok(service_id)
+        self.with_lock(|| {
+            let now = unix_now();
+            let ours = lease.observation(&self.node_id, now);
+            let service_id = ours.service_id.clone();
+            let mut catalog = self.read()?;
+            catalog.observations.retain(|existing| {
+                existing.provenance.observer != self.node_id || existing.service_id != service_id
+            });
+            catalog.observations.push(ours);
+            catalog.normalize();
+            self.write(&catalog)?;
+            Ok(service_id)
+        })
     }
 
     /// Take this node's entry for `kind` out of the pool. `false` means there
@@ -450,23 +456,77 @@ impl Publisher {
         if !self.path.exists() {
             return Ok(false);
         }
-        let service_id = Lease::new(kind).service_id(&self.node_id);
-        let mut catalog = self.read()?;
-        let before = catalog.observations.len();
-        catalog.observations.retain(|existing| {
-            existing.provenance.observer != self.node_id || existing.service_id != service_id
-        });
-        if catalog.observations.len() == before {
-            return Ok(false);
+        self.with_lock(|| {
+            let service_id = Lease::new(kind).service_id(&self.node_id);
+            let mut catalog = self.read()?;
+            let before = catalog.observations.len();
+            catalog.observations.retain(|existing| {
+                existing.provenance.observer != self.node_id || existing.service_id != service_id
+            });
+            if catalog.observations.len() == before {
+                return Ok(false);
+            }
+            self.write(&catalog)?;
+            Ok(true)
+        })
+    }
+
+    /// Serialize read-modify-write for this authoritative catalog. This is a
+    /// bounded per-host transaction lock, not distributed consensus: an
+    /// unavailable lock fails the caller rather than writing a lost update.
+    pub(crate) fn with_lock<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let lock = self.path.with_extension("json.lock");
+        if let Some(parent) = lock.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        self.write(&catalog)?;
-        Ok(true)
+        let started = Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    let _ = file.sync_all();
+                    let result = operation();
+                    let _ = std::fs::remove_file(&lock);
+                    return result;
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    // A crashed owner may leave a lock behind. Reap only an
+                    // old lock; a live one is never removed out from under it.
+                    if let Ok(metadata) = std::fs::metadata(&lock) {
+                        if metadata
+                            .modified()
+                            .ok()
+                            .and_then(|time| time.elapsed().ok())
+                            .is_some_and(|age| age > Duration::from_secs(30))
+                        {
+                            let _ = std::fs::remove_file(&lock);
+                            continue;
+                        }
+                    }
+                    if started.elapsed() > Duration::from_secs(5) {
+                        return Err(Error::new(
+                            ErrorKind::WouldBlock,
+                            "service lease catalog transaction lock unavailable",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// A file we cannot parse is not ours to overwrite: another application's
     /// entries may be in it, and clobbering them would take a healthy service
     /// out of the catalog to publish our own.
-    fn read(&self) -> Result<ServiceCatalog, Error> {
+    pub(crate) fn read(&self) -> Result<ServiceCatalog, Error> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -493,7 +553,7 @@ impl Publisher {
 
     /// Write through a sibling temp file: a reader either sees the old catalog
     /// or the new one, never half of each.
-    fn write(&self, catalog: &ServiceCatalog) -> Result<(), Error> {
+    pub(crate) fn write(&self, catalog: &ServiceCatalog) -> Result<(), Error> {
         let body = serde_json::to_vec_pretty(catalog)
             .map_err(|error| invalid(format!("serialise the catalog: {error}")))?;
         if let Some(parent) = self.path.parent() {
