@@ -395,11 +395,20 @@ async fn reconcile_reservation_pulse(id: &str) -> Result<(), AnyError> {
                 ),
             ),
             Ok(report) => (
-                "ok".to_owned(),
+                if report
+                    .migrations
+                    .iter()
+                    .all(|migration| migration.status == "ok")
+                {
+                    "ok".to_owned()
+                } else {
+                    "failed".to_owned()
+                },
                 format!(
-                    "{} action(s): {}; grants={} node_reservations={} state={}",
+                    "{} action(s): {}; migrations: {}; grants={} node_reservations={} state={}",
                     report.actions.len(),
                     serde_json::to_string(&report.actions).unwrap_or_else(|_| "[]".into()),
+                    serde_json::to_string(&report.migrations).unwrap_or_else(|_| "[]".into()),
                     report.grants,
                     report.node_reservations,
                     report.path
