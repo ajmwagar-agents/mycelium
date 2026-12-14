@@ -1,0 +1,28 @@
+[package]
+name = "mcp-oauth-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native authoritative OAuth state for anycast MCP: Records canonical state, Geode key/credential leases, Unibus invalidation"
+
+[dependencies]
+anyhow = "1"
+base64.workspace = true
+fs2 = "0.4"
+feed-rs = "=3.0.0"
+fungos-records = { git = "https://github.com/mycelium-linux/records.git", rev = "1fa03a239b6191f61ecf9d5f9c5284ba9045a1cd" }
+jsonwebtoken.workspace = true
+libc.workspace = true
+rand_core.workspace = true
+rsa = { version = "0.9", features = ["pem"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tiny_http = "0.12"
+unibus = { git = "https://github.com/mycelium-linux/unibus.git", rev = "8bf8f79" }
+ureq = "2"
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
