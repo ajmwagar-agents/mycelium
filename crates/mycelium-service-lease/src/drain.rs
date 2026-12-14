@@ -142,6 +142,7 @@ pub struct Drain {
     deadline: u64,
     phase: Phase,
     failure: Option<Failure>,
+    checkpoint: Option<Digest>,
     records_watermark: Option<u64>,
 }
 
@@ -154,6 +155,7 @@ impl Drain {
             deadline,
             phase: Phase::Open,
             failure: None,
+            checkpoint: None,
             records_watermark: None,
         }
     }
@@ -176,6 +178,16 @@ impl Drain {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// The checkpoint digest preserved at gate 2, once it exists.
+    pub fn checkpoint_digest(&self) -> Option<Digest> {
+        self.checkpoint
+    }
+
+    /// The Records watermark flushed at gate 3, once it exists.
+    pub fn records_watermark(&self) -> Option<u64> {
+        self.records_watermark
     }
 
     /// The scope string a VFS/Records evidence producer must bind to.
@@ -227,6 +239,7 @@ impl Drain {
         if !evidence.preserved || evidence.digest == [0; 32] {
             return Err(self.fail(Failure::CheckpointUnavailable));
         }
+        self.checkpoint = Some(evidence.digest);
         self.phase = Phase::Checkpointed;
         Ok(())
     }
@@ -800,7 +813,7 @@ mod tests {
     #[test]
     fn abrupt_loss_fences_rejoin_until_deterministic_reconciliation() {
         let mut emergency = Emergency::record(incident());
-        assert!(emergency.rejoin_allowed() == false);
+        assert!(!emergency.rejoin_allowed());
         emergency.recover(&RecoveryObservation {
             source: SourceAvailability::Available,
             restored_checkpoint: true,

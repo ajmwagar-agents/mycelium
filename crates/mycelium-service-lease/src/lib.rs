@@ -17,6 +17,7 @@ use fpl_resource_observation::{
 
 pub mod drain;
 pub mod placement;
+pub mod reservation;
 
 /// The provider string the daemon trusts for an application-owned lease. A
 /// lease that names another provider is ignored rather than guessed at.
