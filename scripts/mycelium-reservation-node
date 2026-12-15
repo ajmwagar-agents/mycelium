@@ -156,7 +156,7 @@ def import_node(desc, name, workload, epoch, source_name):
     owner = desc["owner"]
     node_id = node["node_id"]
     source_ssh = source["sync_ssh"]
-    source_vfs_bin = source["vfs_bin"]
+    source_vfs_bin = source.get("vfs_remote_bin", source["vfs_bin"])
     source_records_bin = source["records_bin"]
 
     sync = run([vfs, "--root", str(vfsroot), "--cas", str(cas), "--actor", node_id,
