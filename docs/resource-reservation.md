@@ -15,7 +15,7 @@ or paid-capacity path.
 | Durable planner state | `$MYCELIUM_HOME/reservation.json` owned by `myceliumd` |
 | Shell/Soil host projection | `mycelium reservation status|reconcile`; `wit/soil-reservation.wit` |
 | Node health and free capacity observations | existing `HostHealth` / fleet observation path |
-| Bob dynamic builders / Boat sandboxes | `ElasticSupplier` with explicit authorization, spend and TTL bounds |
+| Bob dynamic builders / Boat sandboxes / RunPod GPUs | `ElasticSupplier` with explicit authorization, spend and TTL bounds; RunPod stays `simulated` (zero spend) until budget approval |
 | Incident persistence | existing Pulse or Unibus incident payloads |
 
 ## Placement rules
@@ -71,8 +71,11 @@ exact source lease was withdrawn, and shutdown was safe.
 ## Elastic providers
 
 Simulated providers are listed first and spend nothing. They are suitable for
-qualifying a disposable workload before any paid capacity exists. A real Bob or
-Boat supplier is eligible only when:
+qualifying a disposable workload before any paid capacity exists. RunPod is
+modelled as an elastic provider for dry-run planning: `ProviderKind::Runpod`
+with `simulated: true` yields zero spend and is the only RunPod form allowed
+without a separately approved budget. A real Bob, Boat, or RunPod supplier is
+eligible only when:
 
 - `Authorization::verified` is true and the reference is non-empty;
 - the requested TTL does not exceed `Authorization::max_ttl_secs`;
@@ -99,9 +102,11 @@ For the current local gaming relief, the safe sequence is:
 5. Run `reconcile` from the existing Pulse step to expire the node reservation
    and return `agora-one` when the TTL ends.
 
-No step in this contract creates paid Boat/Bob capacity. Real capacity requires
-an already verified authorization and a bounded TTL; otherwise the plan stays
-blocked.
+No step in this contract creates paid Boat/Bob/RunPod capacity. Real capacity
+requires an already verified authorization, a non-empty budget reference, and a
+bounded TTL; otherwise the plan stays blocked. RunPod scale-up must also stay
+within the approved budget and TTL and must be released by the normal expiry and
+hysteresis path.
 
 ## Qualification
 
