@@ -409,6 +409,11 @@ pub struct Grant {
     pub provider: Option<String>,
     pub migratable: bool,
     pub state: GrantState,
+    /// Target chosen when a higher-priority node reservation evacuates this
+    /// grant. Pulse's canonical executor reads this from the one reservation
+    /// state file; it is not a second placement registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_target: Option<Placement>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,6 +486,12 @@ pub enum Action {
         workload: String,
         source: String,
         deadline: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Placement>,
+        #[serde(default)]
+        source_epoch: u64,
+        #[serde(default)]
+        target_epoch: u64,
     },
     NodeAvailable {
         node: String,
@@ -883,6 +894,7 @@ impl Ledger {
             provider,
             migratable: request.migratable,
             state: GrantState::Active,
+            migration_target: None,
         };
         self.grants.insert(request.workload.clone(), grant.clone());
         Ok(grant)
@@ -992,6 +1004,7 @@ impl Ledger {
             .cloned()
             .collect();
         let mut tasks = Vec::new();
+        let mut targets: BTreeMap<String, Placement> = BTreeMap::new();
         for victim in &victims {
             let remaining = victim.expires_at.saturating_sub(now).max(1);
             let request = Request {
@@ -1010,6 +1023,7 @@ impl Ledger {
                 blocked.push(victim.workload.clone());
                 continue;
             }
+            targets.insert(victim.workload.clone(), decision.placement.clone());
             tasks.push(EvacuationTask {
                 workload: victim.workload.clone(),
                 source: node.clone(),
@@ -1036,6 +1050,7 @@ impl Ledger {
         for victim in &victims {
             if let Some(grant) = self.grants.get_mut(&victim.workload) {
                 grant.state = GrantState::Draining;
+                grant.migration_target = targets.get(&victim.workload).cloned();
             }
         }
         self.nodes.insert(node.into(), reservation.clone());
@@ -1160,6 +1175,7 @@ impl Ledger {
         grant.epoch = target_epoch;
         grant.provider = provider;
         grant.state = GrantState::Active;
+        grant.migration_target = None;
         grant.expires_at = now.saturating_add(grant.expires_at.saturating_sub(now).max(1));
         self.next_epoch.insert(workload.into(), target_epoch);
         Ok(grant.clone())
@@ -1228,10 +1244,12 @@ impl Ledger {
             actions.push(Action::NodeAvailable { node });
         }
 
-        let migrations: Vec<(String, String, u64)> = self
+        let migrations: Vec<(String, String, u64, Option<Placement>, u64, u64)> = self
             .grants
             .values()
-            .filter(|grant| grant.state == GrantState::Active)
+            .filter(|grant| {
+                matches!(grant.state, GrantState::Active | GrantState::Draining)
+            })
             .filter_map(|grant| {
                 let reservation = self.nodes.get(&grant.node)?;
                 if reservation.expires_at <= now
@@ -1244,16 +1262,22 @@ impl Ledger {
                     grant.workload.clone(),
                     grant.node.clone(),
                     now.saturating_add(policy.migration_deadline_secs),
+                    grant.migration_target.clone(),
+                    grant.epoch,
+                    grant.epoch.saturating_add(1),
                 ))
             })
             .collect();
-        for (workload, source, deadline) in migrations {
+        for (workload, source, deadline, target, source_epoch, target_epoch) in migrations {
             if let Some(grant) = self.grants.get_mut(&workload) {
                 grant.state = GrantState::Draining;
                 actions.push(Action::Migrate {
                     workload,
                     source,
                     deadline,
+                    target,
+                    source_epoch,
+                    target_epoch,
                 });
             }
         }
@@ -1675,6 +1699,32 @@ mod tests {
             Placement::Remote { .. }
         ));
         assert_eq!(ledger.grant("render").unwrap().state, GrantState::Draining);
+        assert!(matches!(
+            ledger.grant("render").unwrap().migration_target,
+            Some(Placement::Remote { .. })
+        ));
+
+        // A successor daemon reloads the same durable state and Pulse still
+        // emits the migration with the recorded target; draining grants are
+        // not stranded on restart.
+        let mut successor =
+            Ledger::from_json(&ledger.to_json().unwrap()).expect("reload reservation ledger");
+        let actions = successor.reconcile(102, &policy());
+        let migrate = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Migrate {
+                    workload,
+                    source,
+                    target,
+                    ..
+                } => Some((workload.clone(), source.clone(), target.clone())),
+                _ => None,
+            })
+            .expect("successor reconcile emits pending migration");
+        assert_eq!(migrate.0, "render");
+        assert_eq!(migrate.1, "agora-one");
+        assert!(matches!(migrate.2, Some(Placement::Remote { .. })));
     }
 
     #[test]

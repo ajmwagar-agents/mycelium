@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Canonical Pulse reservation migration executor.
+
+Discovered automatically by myceliumd (`$MYCELIUM_HOME/bin/mycelium-reservation-executor`)
+so `reservation.json` needs no manual hook. It validates a descriptor under
+`$MYCELIUM_HOME/reservation-workloads/<workload>.json`, runs the canonical node
+helper on source and target, fences via the one placement::Store file, and
+prints a JSON receipt to stdout.
+"""
+import base64
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run(cmd, input_text=None):
+    print("+", " ".join(map(str, cmd)), file=sys.stderr)
+    result = subprocess.run(cmd, text=True, input=input_text, capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({result.returncode}): {' '.join(map(str, cmd))}\n{result.stdout}\n{result.stderr}"
+        )
+    return result
+
+
+def invocation(node, helper, action, name, ctx):
+    encoded = base64.b64encode(json.dumps(ctx).encode()).decode()
+    if node.get("ssh"):
+        return ["ssh", "-o", "BatchMode=yes", node["ssh"], "python3", helper, action, name, encoded]
+    return ["python3", helper, action, name, encoded]
+
+
+def placement(bin_path, store, node_id, command, desc, workload, owner, epoch, extra):
+    cmd = [bin_path, "--path", store, "--node-id", node_id, command,
+           "--resource", desc["resource"], "--owner", owner, "--epoch", str(epoch)] + extra
+    return json.loads(run(cmd).stdout)
+
+
+def main():
+    raw = sys.stdin.read()
+    action = json.loads(raw)
+    migrate = action.get("migrate") or action.get("Migrate") or action
+    workload = migrate["workload"]
+    source = migrate["source"]
+    deadline = migrate["deadline"]
+    target_placement = migrate.get("target")
+    if not isinstance(target_placement, dict):
+        raise RuntimeError("canonical executor needs the planner's migration target")
+    if "remote" in target_placement:
+        target = target_placement["remote"]["node"]
+    elif "local" in target_placement:
+        target = target_placement["local"]["node"]
+    else:
+        raise RuntimeError("canonical executor only migrates to host placements")
+    source_epoch = migrate.get("source_epoch") or 1
+    target_epoch = migrate.get("target_epoch") or (source_epoch + 1)
+
+    home = Path(os.environ.get("MYCELIUM_HOME", Path.home() / ".mycelium"))
+    descriptor_dir = Path(os.environ.get("MYCELIUM_RESERVATION_WORKLOAD_DIR", home / "reservation-workloads"))
+    desc_path = descriptor_dir / f"{workload}.json"
+    desc = json.loads(desc_path.read_text())
+    desc["_peer_node"] = target
+    if source not in desc["nodes"] or target not in desc["nodes"]:
+        raise RuntimeError(f"descriptor lacks node {source} or {target}")
+    desc["source"] = source
+
+    placement_bin = desc["placement_bin"]
+    store = desc["placement_store"]
+    owner = desc["owner"]
+    src_node = desc["nodes"][source]
+    dst_node = desc["nodes"][target]
+    helper = desc.get("node_helper", str(home / "bin/mycelium-reservation-node"))
+    evidence = Path(desc.get("evidence_dir", str(home / "reservation-receipts"))) / workload
+    evidence.mkdir(parents=True, exist_ok=True)
+
+    ttl = max(1, min(3600, int(deadline) - int(__import__("time").time())))
+    source_claim = placement(placement_bin, store, src_node["node_id"], "claim", desc, workload,
+                             owner, source_epoch, ["--endpoint", src_node["endpoint"], "--ttl-secs", str(ttl)])
+    ctx_source = {"descriptor": desc, "workload": workload, "epoch": source_epoch}
+    exported = run(invocation(src_node, helper, "export", source, ctx_source))
+    export_receipt = json.loads(exported.stdout)
+
+    ctx_target = {"descriptor": desc, "workload": workload, "epoch": target_epoch, "source": source}
+    imported = run(invocation(dst_node, helper, "import", target, ctx_target))
+    import_receipt = json.loads(imported.stdout)
+    if export_receipt["manifest_cid"] != import_receipt["manifest_cid"]:
+        raise RuntimeError("source and target manifest CIDs differ")
+
+    target_claim = placement(placement_bin, store, dst_node["node_id"], "claim", desc, workload,
+                             owner, target_epoch, ["--endpoint", dst_node["endpoint"], "--ttl-secs", str(ttl)])
+    old_check = subprocess.run([placement_bin, "--path", store, "--node-id", dst_node["node_id"], "check",
+                                "--resource", desc["resource"], "--owner", owner, "--epoch", str(source_epoch)],
+                               text=True, capture_output=True)
+    stale_marker = evidence / "stale-sink-marker.txt"
+    if stale_marker.exists():
+        stale_marker.unlink()
+    old_sink = subprocess.run([placement_bin, "--path", store, "--node-id", dst_node["node_id"], "sink",
+                               "--resource", desc["resource"], "--owner", owner, "--epoch", str(source_epoch),
+                               "--marker", str(stale_marker)], text=True, capture_output=True)
+    if old_check.returncode == 0 or old_sink.returncode == 0 or stale_marker.exists():
+        raise RuntimeError("stale source epoch was not fenced")
+    target_marker = evidence / f"target-sink-{target_epoch}.txt"
+    target_sink = placement(placement_bin, store, dst_node["node_id"], "sink", desc, workload,
+                            owner, target_epoch, ["--marker", str(target_marker)])
+    if not target_marker.exists():
+        raise RuntimeError("target sink marker missing")
+
+    receipt = {
+        "schema": "mycelium.reservation-executor-receipt/1",
+        "verdict": "pass",
+        "action": action,
+        "target": target,
+        "source_epoch": source_epoch,
+        "target_epoch": target_epoch,
+        "source_claim": source_claim,
+        "target_claim": target_claim,
+        "stale_epoch_fenced": {
+            "check_rc": old_check.returncode,
+            "sink_rc": old_sink.returncode,
+            "marker_absent": not stale_marker.exists(),
+        },
+        "manifest_cid": import_receipt["manifest_cid"],
+        "manifest_identity_equal": True,
+        "source_replica_verify": export_receipt["replica_verify"],
+        "target_replica_verify": import_receipt["replica_verify"],
+        "records_sync": import_receipt["records_sync"],
+        "restore": import_receipt["restore"],
+        "exact_index_preserved": import_receipt["exact_index_preserved"],
+        "target_sink": target_sink,
+        "paid_provisioning": False,
+        "neo_or_firetv": False,
+    }
+    (evidence / f"receipt-{workload}-{source_epoch}-{target_epoch}.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps(receipt))
+
+
+if __name__ == "__main__":
+    main()

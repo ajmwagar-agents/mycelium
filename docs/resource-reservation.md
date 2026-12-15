@@ -137,3 +137,24 @@ fpl bob remote --host pris --back "" -- cargo test \
 - Preempting live gaming, interactive services, or workloads the ledger did not
   grant.
 - Creating paid capacity without a verified authorization reference.
+
+## Canonical Pulse executor
+
+`myceliumd` discovers the canonical executor automatically without a manual
+`migration_hook` in `$MYCELIUM_HOME/reservation.json`:
+
+1. an explicit `migration_hook` (compatibility override), then
+2. `MYCELIUM_RESERVATION_EXECUTOR`, then
+3. `$MYCELIUM_HOME/bin/mycelium-reservation-executor`, then
+4. a sibling of the running daemon binary, then
+5. `/usr/local/libexec/mycelium/mycelium-reservation-executor`.
+
+The canonical scripts are `scripts/mycelium-reservation-executor` and
+`scripts/mycelium-reservation-node`. The executor reads a per-workload
+descriptor from `$MYCELIUM_HOME/reservation-workloads/<workload>.json`, uses the
+one `placement::Store` file for source/target epoch claims and fencing, runs
+the node helper over SSH when needed, and records our verified VFS/Records
+replication, exact-index restore, and stale-epoch fence receipt. Successful
+receipts are stored in the same `reservation.json` state file keyed by
+`workload:source:epoch`, so a successor daemon does not replay a completed
+migration and a restart automatically picks up any still-draining grant.
