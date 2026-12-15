@@ -48,10 +48,11 @@ def main():
     target_placement = migrate.get("target")
     if not isinstance(target_placement, dict):
         raise RuntimeError("canonical executor needs the planner's migration target")
-    if "remote" in target_placement:
-        target = target_placement["remote"]["node"]
-    elif "local" in target_placement:
-        target = target_placement["local"]["node"]
+    lowered = {str(k).lower(): v for k, v in target_placement.items()}
+    if "remote" in lowered:
+        target = lowered["remote"]["node"]
+    elif "local" in lowered:
+        target = lowered["local"]["node"]
     else:
         raise RuntimeError("canonical executor only migrates to host placements")
     source_epoch = migrate.get("source_epoch") or 1

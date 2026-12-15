@@ -98,7 +98,7 @@ def export_node(desc, name, workload, epoch):
 
     # Records store is present and durable; target pulls it over native sync.
     if not (records / "records.sqlite3").exists():
-        run([records_bin, "--root", str(records), "init"])
+        subprocess.run([records_bin, "--root", str(records), "init"], text=True, capture_output=True)
     append_payload = json.dumps({
         "entity_id": f"reservation-{workload}-{epoch}-{name}",
         "kind": "record.put",
@@ -163,7 +163,7 @@ def import_node(desc, name, workload, epoch, source_name):
                 "--remote-bin", source_vfs_bin, "--remote-role", "full"])
     (evidence / "vfs_sync.json").write_text(sync.stdout)
 
-    run([records_bin, "--root", str(records), "init"])
+    subprocess.run([records_bin, "--root", str(records), "init"], text=True, capture_output=True)
     rec_sync = run([records_bin, "--root", str(records), "sync", "--book", "soil",
                     "--ssh", source_ssh, "--remote-root", str(source_root / "records"),
                     "--remote-binary", source_records_bin])
