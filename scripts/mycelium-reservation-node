@@ -72,7 +72,8 @@ def export_node(desc, name, workload, epoch):
     node_id = node["node_id"]
 
     # Exact staged-index + dirty-worktree backup into the existing VFS/CAS.
-    run([wtb, "backup", "--target", "worker", "--vfs-root", str(vfsroot), "--cas", str(cas),
+    run([wtb, "backup", "--target", str(work), "--name", "worker",
+         "--vfs-root", str(vfsroot), "--cas", str(cas),
          "--authorized-root", str(root), "--allow-node", node_id, "--allow-node",
          desc["nodes"][desc["_peer_node"]]["node_id"], "--owner", owner,
          "--out", str(evidence / "backup.json")])
