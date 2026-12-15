@@ -1247,9 +1247,7 @@ impl Ledger {
         let migrations: Vec<(String, String, u64, Option<Placement>, u64, u64)> = self
             .grants
             .values()
-            .filter(|grant| {
-                matches!(grant.state, GrantState::Active | GrantState::Draining)
-            })
+            .filter(|grant| matches!(grant.state, GrantState::Active | GrantState::Draining))
             .filter_map(|grant| {
                 let reservation = self.nodes.get(&grant.node)?;
                 if reservation.expires_at <= now
