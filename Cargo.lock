@@ -3333,6 +3333,7 @@ dependencies = [
  "mycelium-peer-protocol",
  "mycelium-plugins-lua",
  "mycelium-service-lease",
+ "plist",
  "rand_core 0.6.4",
  "rcgen",
  "reqwest 0.12.28",

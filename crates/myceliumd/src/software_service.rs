@@ -1,6 +1,7 @@
 //! Locally authorized native service activation. Release manifests never supply
 //! commands, service names, or health probes. This adapter manages only an
-//! explicitly bound systemd unit whose executable is the package's current link.
+//! explicitly bound systemd unit (Linux) or launchd label/plist (macOS) whose
+//! executable is the package's current link.
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -12,12 +13,22 @@ use serde::{Deserialize, Serialize};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceManager {
+    #[default]
+    Systemd,
+    Launchd,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceBinding {
     pub unit: String,
     #[serde(default)]
     pub user_manager: bool,
+    #[serde(default)]
+    pub manager: ServiceManager,
     pub readiness: Readiness,
     #[serde(default = "startup_timeout")]
     pub timeout_secs: u64,
@@ -96,19 +107,29 @@ pub fn binding(name: &str) -> Result<Option<ServiceBinding>, Error> {
 
 impl ServiceBinding {
     pub fn validate(&self) -> Result<(), Error> {
-        if self.unit.len() > 128
-            || !self.unit.ends_with(".service")
-            || !self
+        let unit_valid = self.unit.len() <= 128
+            && self
                 .unit
                 .as_bytes()
                 .first()
                 .is_some_and(u8::is_ascii_alphanumeric)
-            || !self
-                .unit
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
-            || !(1..=60).contains(&self.timeout_secs)
-        {
+            && match self.manager {
+                ServiceManager::Systemd => {
+                    self.unit.ends_with(".service")
+                        && self
+                            .unit
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+                }
+                ServiceManager::Launchd => {
+                    !self.unit.ends_with(".plist")
+                        && self
+                            .unit
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+                }
+            };
+        if !unit_valid || !(1..=60).contains(&self.timeout_secs) {
             return Err("invalid native service binding".into());
         }
         let (request, prefix) = match &self.readiness {
@@ -212,6 +233,148 @@ impl ServiceBinding {
         Ok(())
     }
 
+    fn launchd_domain(&self) -> String {
+        if self.user_manager {
+            format!("gui/{}", unsafe { libc::getuid() })
+        } else {
+            "system".into()
+        }
+    }
+
+    fn launchd_plist_path(&self) -> Result<PathBuf, Error> {
+        let dir = if self.user_manager {
+            let home = std::env::var_os("HOME")
+                .ok_or("HOME is required for a launchd LaunchAgent binding")?;
+            PathBuf::from(home).join("Library/LaunchAgents")
+        } else {
+            PathBuf::from("/Library/LaunchDaemons")
+        };
+        Ok(dir.join(format!("{}.plist", self.unit)))
+    }
+
+    fn launchd_print(&self) -> Result<Option<String>, Error> {
+        let target = format!("{}/{}", self.launchd_domain(), self.unit);
+        let output = Command::new("launchctl")
+            .args(["print", &target])
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let text = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+            if text.contains("could not find service")
+                || text.contains("service not found")
+                || text.contains("no such process")
+            {
+                return Ok(None);
+            }
+            return Err(format!("launchd service inspection failed: {}", stderr.trim()).into());
+        }
+        Ok(Some(String::from_utf8(output.stdout)?))
+    }
+
+    fn launchd_state(&self) -> Result<Option<(String, Option<u32>)>, Error> {
+        let Some(output) = self.launchd_print()? else {
+            return Ok(None);
+        };
+        Ok(Some(parse_launchd_print(&output)?))
+    }
+
+    fn launchd_pid(&self) -> Result<String, Error> {
+        let Some((state, pid)) = self.launchd_state()? else {
+            return Err("native service is not loaded".into());
+        };
+        if state != "running" {
+            return Err("native service is not active".into());
+        }
+        let pid = pid.ok_or("launchd service has no running pid")?;
+        if pid == 0 {
+            return Err("launchd service has no running pid".into());
+        }
+        Ok(pid.to_string())
+    }
+
+    fn launchd_preflight(&self, executable: &Path) -> Result<(), Error> {
+        let path = self.launchd_plist_path()?;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_file() {
+            return Err("launchd plist must be a regular non-symlink file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let expected_uid = if self.user_manager {
+                unsafe { libc::getuid() }
+            } else {
+                0
+            };
+            if metadata.uid() != expected_uid {
+                return Err("launchd plist owner does not match the target domain".into());
+            }
+            if metadata.permissions().mode() & 0o022 != 0 {
+                return Err("launchd plist must not be group/world writable".into());
+            }
+        }
+        let value = plist::Value::from_reader(std::fs::File::open(&path)?)?;
+        check_launchd_plist(&value, &self.unit, executable)?;
+        Ok(())
+    }
+
+    fn launchd_stop(&self) -> Result<(), Error> {
+        let target = format!("{}/{}", self.launchd_domain(), self.unit);
+        let output = Command::new("launchctl")
+            .args(["bootout", &target])
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let text = stderr.to_ascii_lowercase();
+            if !(text.contains("could not find service")
+                || text.contains("no such process")
+                || text.contains("not loaded"))
+                && self.launchd_state()?.is_some()
+            {
+                return Err(format!("launchd bootout failed: {}", stderr.trim()).into());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
+        loop {
+            if self.launchd_state()?.is_none() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("launchd service did not unload within its activation deadline".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn launchd_start(&self) -> Result<(), Error> {
+        let plist = self.launchd_plist_path()?;
+        let domain = self.launchd_domain();
+        let plist = plist
+            .to_str()
+            .ok_or("launchd plist path is not valid UTF-8")?;
+        let output = Command::new("launchctl")
+            .args(["bootstrap", &domain, plist])
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "launchd bootstrap failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn launchd_check(&self, digest: &str) -> Result<(), Error> {
+        let pid = self.launchd_pid()?;
+        let executable = pid_executable(&pid)?;
+        if mycelium_peer_protocol::sha256_hex(&std::fs::read(executable)?) != digest {
+            return Err("native service is not executing the desired signed digest".into());
+        }
+        self.probe(&pid)
+    }
+
     fn probe(&self, pid: &str) -> Result<(), Error> {
         if !self.owns_listener(pid)? {
             return Err("readiness listener is not owned by the supervised service".into());
@@ -263,6 +426,43 @@ impl ServiceBinding {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn owns_listener(&self, pid: &str) -> Result<bool, Error> {
+        let lsof = if Path::new("/usr/sbin/lsof").is_file() {
+            "/usr/sbin/lsof"
+        } else {
+            "lsof"
+        };
+        match &self.readiness {
+            Readiness::Unix { path, .. } | Readiness::UnixJson { path, .. } => {
+                let output = Command::new(lsof)
+                    .args(["-n", "-P", "-a", "-p", pid, "-U", "-Fn"])
+                    .output()?;
+                if !output.status.success() {
+                    return Ok(false);
+                }
+                let wanted = path.to_str().ok_or("health socket path is not UTF-8")?;
+                Ok(String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| line.strip_prefix('n'))
+                    .any(|found| found == wanted))
+            }
+            Readiness::Tcp { address, .. } | Readiness::HttpJson { address, .. } => {
+                let filter = format!("-iTCP:{}", address.port());
+                let output = Command::new(lsof)
+                    .args(["-n", "-P", "-a", "-p", pid, &filter, "-sTCP:LISTEN", "-Fn"])
+                    .output()?;
+                if !output.status.success() {
+                    return Ok(false);
+                }
+                Ok(String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.starts_with('n') && line.len() > 1))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn owns_listener(&self, pid: &str) -> Result<bool, Error> {
         let inodes: Vec<String> = match &self.readiness {
             Readiness::Unix { path, .. } | Readiness::UnixJson { path, .. } => {
@@ -317,6 +517,91 @@ impl ServiceBinding {
         }
         Ok(false)
     }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn owns_listener(&self, _pid: &str) -> Result<bool, Error> {
+        Err("listener ownership inspection is not implemented on this platform".into())
+    }
+}
+
+fn pid_executable(pid: &str) -> Result<PathBuf, Error> {
+    #[cfg(target_os = "macos")]
+    {
+        let lsof = if Path::new("/usr/sbin/lsof").is_file() {
+            "/usr/sbin/lsof"
+        } else {
+            "lsof"
+        };
+        let output = Command::new(lsof)
+            .args(["-n", "-P", "-a", "-p", pid, "-d", "txt", "-Fn"])
+            .output()?;
+        if !output.status.success() {
+            return Err("native process executable inspection failed".into());
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some(path) = line.strip_prefix('n') {
+                let path = PathBuf::from(path);
+                if path.is_file() {
+                    return Ok(path);
+                }
+            }
+        }
+        return Err("native process executable not found".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Ok(PathBuf::from(format!("/proc/{pid}/exe")));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Err("native process executable inspection is not implemented on this platform".into())
+    }
+}
+
+fn parse_launchd_print(output: &str) -> Result<(String, Option<u32>), Error> {
+    let mut state = None;
+    let mut pid = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("state = ") {
+            state = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("pid = ") {
+            pid = value.trim().parse::<u32>().ok();
+        }
+    }
+    let state = state.ok_or("launchd service print lacked state")?;
+    Ok((state, pid))
+}
+
+fn check_launchd_plist(
+    value: &plist::Value,
+    expected_label: &str,
+    executable: &Path,
+) -> Result<(), Error> {
+    let dict = value
+        .as_dictionary()
+        .ok_or("launchd plist root must be a dictionary")?;
+    if let Some(label) = dict.get("Label").and_then(|value| value.as_string()) {
+        if label != expected_label {
+            return Err("launchd plist Label does not match the bound service".into());
+        }
+    }
+    let arguments = dict
+        .get("ProgramArguments")
+        .and_then(|value| value.as_array())
+        .ok_or("launchd plist needs ProgramArguments")?;
+    let program = arguments
+        .first()
+        .and_then(|value| value.as_string())
+        .ok_or("launchd ProgramArguments needs a string executable")?;
+    let executable = executable
+        .to_str()
+        .ok_or("package executable path is not valid UTF-8")?;
+    if program != executable {
+        return Err("launchd plist must execute this package's current binary directly".into());
+    }
+    Ok(())
 }
 
 pub fn exec_start_matches(exec_start: &str, executable: &Path) -> bool {
@@ -335,67 +620,101 @@ pub fn exec_start_matches(exec_start: &str, executable: &Path) -> bool {
 
 impl Lifecycle for ServiceBinding {
     fn check(&self, digest: &str) -> Result<(), Error> {
-        let pid = self.property("MainPID")?;
-        if pid.is_empty()
-            || pid == "0"
-            || !pid.bytes().all(|b| b.is_ascii_digit())
-            || self.property("ActiveState")? != "active"
-        {
-            return Err("native service is not active".into());
+        match self.manager {
+            ServiceManager::Systemd => {
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = digest;
+                    return Err("systemd package service activation requires Linux".into());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let pid = self.property("MainPID")?;
+                    if pid.is_empty()
+                        || pid == "0"
+                        || !pid.bytes().all(|b| b.is_ascii_digit())
+                        || self.property("ActiveState")? != "active"
+                    {
+                        return Err("native service is not active".into());
+                    }
+                    let executable = pid_executable(&pid)?;
+                    if mycelium_peer_protocol::sha256_hex(&std::fs::read(executable)?) != digest {
+                        return Err(
+                            "native service is not executing the desired signed digest".into()
+                        );
+                    }
+                    self.probe(&pid)
+                }
+            }
+            ServiceManager::Launchd => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = digest;
+                    return Err("launchd package service activation requires macOS".into());
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    self.launchd_check(digest)
+                }
+            }
         }
-        if mycelium_peer_protocol::sha256_hex(&std::fs::read(format!("/proc/{pid}/exe"))?) != digest
-        {
-            return Err("native service is not executing the desired signed digest".into());
-        }
-        self.probe(&pid)
     }
     fn preflight(&self, executable: &Path) -> Result<(), Error> {
         self.validate()?;
-        if !cfg!(target_os = "linux") {
-            return Err(
-                "native package service activation currently requires Linux systemd".into(),
-            );
+        match self.manager {
+            ServiceManager::Systemd => {
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = executable;
+                    return Err(
+                        "native package service activation currently requires Linux systemd".into(),
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if !exec_start_matches(&self.property("ExecStart")?, executable) {
+                        return Err(
+                            "native unit must execute this package's current binary directly"
+                                .into(),
+                        );
+                    }
+                    Ok(())
+                }
+            }
+            ServiceManager::Launchd => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = executable;
+                    return Err("launchd package service activation requires macOS".into());
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    self.launchd_preflight(executable)
+                }
+            }
         }
-        if !exec_start_matches(&self.property("ExecStart")?, executable) {
-            return Err("native unit must execute this package's current binary directly".into());
-        }
-        Ok(())
     }
     fn stop(&self) -> Result<(), Error> {
-        self.action("stop")?;
-        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
-        loop {
-            if matches!(
-                self.property("ActiveState")?.as_str(),
-                "inactive" | "failed"
-            ) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("native service did not stop within its activation deadline".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        match self.manager {
+            ServiceManager::Systemd => self.systemd_stop(),
+            ServiceManager::Launchd => self.launchd_stop(),
         }
     }
     fn start(&self) -> Result<(), Error> {
-        // Explicit stop can change failed to inactive without clearing Result
-        // or systemd's restart-rate counter. Reset before rollback recovery,
-        // but don't reset a never-started/unloaded unit (systemd rejects that).
-        let result = self.property("Result")?;
-        if needs_failed_reset(&self.property("ActiveState")?, &result) {
-            self.action("reset-failed")?;
+        match self.manager {
+            ServiceManager::Systemd => self.systemd_start(),
+            ServiceManager::Launchd => self.launchd_start(),
         }
-        self.action("start")
     }
     fn verify(&self, digest: &str) -> Result<(), Error> {
         let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
         let mut consecutive = 0;
         let mut stable_pid = String::new();
         loop {
-            let pid = self.property("MainPID")?;
-            let healthy = self.check(digest).is_ok() && self.property("MainPID")? == pid;
+            let pid = self.main_pid().unwrap_or_default();
+            let healthy = self.check(digest).is_ok() && self.main_pid().unwrap_or_default() == pid;
             if healthy {
-                consecutive = if stable_pid == pid {
+                consecutive = if stable_pid == pid && !pid.is_empty() {
                     consecutive + 1
                 } else {
                     1
@@ -411,6 +730,55 @@ impl Lifecycle for ServiceBinding {
                 return Err("native service failed readiness/stability check".into());
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+impl ServiceBinding {
+    fn main_pid(&self) -> Result<String, Error> {
+        match self.manager {
+            ServiceManager::Systemd => self.property("MainPID"),
+            ServiceManager::Launchd => self.launchd_pid(),
+        }
+    }
+    fn systemd_stop(&self) -> Result<(), Error> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err("systemd package service activation requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.action("stop")?;
+            let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
+            loop {
+                if matches!(
+                    self.property("ActiveState")?.as_str(),
+                    "inactive" | "failed"
+                ) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err("native service did not stop within its activation deadline".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    fn systemd_start(&self) -> Result<(), Error> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err("systemd package service activation requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Explicit stop can change failed to inactive without clearing Result
+            // or systemd's restart-rate counter. Reset before rollback recovery,
+            // but don't reset a never-started/unloaded unit (systemd rejects that).
+            let result = self.property("Result")?;
+            if needs_failed_reset(&self.property("ActiveState")?, &result) {
+                self.action("reset-failed")?;
+            }
+            self.action("start")
         }
     }
 }
@@ -582,6 +950,7 @@ mod tests {
         let mut binding = ServiceBinding {
             unit: "umie.service".into(),
             user_manager: false,
+            manager: ServiceManager::Systemd,
             timeout_secs: 60,
             readiness: Readiness::HttpJson {
                 address: "127.0.0.1:8096".parse().unwrap(),
@@ -746,6 +1115,7 @@ mod tests {
         let binding = ServiceBinding {
             unit: "edge-test.service".into(),
             user_manager: false,
+            manager: ServiceManager::Systemd,
             readiness: Readiness::Tcp {
                 address: listener.local_addr().unwrap(),
                 request: "ping\n".into(),
@@ -763,6 +1133,7 @@ mod tests {
         let mut binding = ServiceBinding {
             unit: "unibus.service".into(),
             user_manager: false,
+            manager: ServiceManager::Systemd,
             readiness: Readiness::Tcp {
                 address: "127.0.0.1:9999".parse().unwrap(),
                 request: "ping\n".into(),
@@ -794,5 +1165,69 @@ mod tests {
             "{ path=/bin/sh ; argv[]=/state/software/unibus/current/unibus ; }",
             binary
         ));
+    }
+
+    #[test]
+    fn launchd_binding_validation_and_parsing_are_bounded() {
+        let mut binding = ServiceBinding {
+            unit: "dev.fpl.mycelium-canary-gitmycd".into(),
+            user_manager: true,
+            manager: ServiceManager::Launchd,
+            readiness: Readiness::Tcp {
+                address: "127.0.0.1:18443".parse().unwrap(),
+                request: "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into(),
+                expect_prefix: "HTTP/1.1 200".into(),
+            },
+            timeout_secs: 15,
+        };
+        assert!(binding.validate().is_ok());
+        binding.unit = "../evil".into();
+        assert!(binding.validate().is_err());
+        binding.unit = "dev.fpl.bad.plist".into();
+        assert!(binding.validate().is_err());
+        binding.unit = "dev.fpl.mycelium-canary-gitmycd".into();
+        let parsed =
+            parse_launchd_print("dev.fpl.x = {\n state = running\n pid = 4321\n}").unwrap();
+        assert_eq!(parsed, ("running".into(), Some(4321)));
+        assert!(parse_launchd_print("dev.fpl.x = {\n state = waiting\n}").is_ok());
+        assert!(parse_launchd_print("no state here").is_err());
+    }
+
+    #[test]
+    fn launchd_plist_must_bind_the_exact_current_binary() {
+        let xml = |program: &str, label: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array><string>{program}</string><string>serve</string></array>
+</dict></plist>"#
+            )
+        };
+        let executable = Path::new("/state/software/loamd/current/loamd");
+        let good = plist::Value::from_reader(std::io::Cursor::new(xml(
+            executable.to_str().unwrap(),
+            "dev.fpl.mycelium-canary-loamd",
+        )))
+        .unwrap();
+        check_launchd_plist(&good, "dev.fpl.mycelium-canary-loamd", executable).unwrap();
+        let wrong_program = plist::Value::from_reader(std::io::Cursor::new(xml(
+            "/bin/sh",
+            "dev.fpl.mycelium-canary-loamd",
+        )))
+        .unwrap();
+        assert!(
+            check_launchd_plist(&wrong_program, "dev.fpl.mycelium-canary-loamd", executable)
+                .is_err()
+        );
+        let wrong_label = plist::Value::from_reader(std::io::Cursor::new(xml(
+            executable.to_str().unwrap(),
+            "dev.fpl.other",
+        )))
+        .unwrap();
+        assert!(
+            check_launchd_plist(&wrong_label, "dev.fpl.mycelium-canary-loamd", executable).is_err()
+        );
     }
 }

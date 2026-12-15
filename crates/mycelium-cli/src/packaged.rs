@@ -159,6 +159,7 @@ fn default_binding() -> myceliumd::software_service::ServiceBinding {
             .to_string_lossy()
             .into_owned(),
         user_manager: false,
+        manager: myceliumd::software_service::ServiceManager::Systemd,
         readiness: myceliumd::software_service::Readiness::UnixJson {
             path: Path::new(HOME).join("myceliumd.sock"),
             request: serde_json::json!({ "method": "hello" }),

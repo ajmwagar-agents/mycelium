@@ -41,3 +41,22 @@ jobs:
         run: scripts/test-install-defaults.sh
       - name: Test uninstall
         run: scripts/test-uninstall.sh
+  macos-software-service:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test launchd-bound software service adapter
+        run: cargo test -p myceliumd software_service
+      - name: Build release CLI for macOS qualification
+        run: cargo build --release --locked -p mycelium-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mycelium-cli-macos-arm64
+          path: target/release/mycelium
+          if-no-files-found: error
