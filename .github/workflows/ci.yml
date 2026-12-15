@@ -29,7 +29,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release CLI
-        run: cargo build --release --locked -p mycelium-cli
+        run: cargo build --release --locked -p mycelium-cli --features iroh-sync
       - uses: actions/upload-artifact@v4
         with:
           name: mycelium-cli-linux-x86_64
@@ -43,7 +43,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release CLI
-        run: cargo build --release --locked -p mycelium-cli
+        run: cargo build --release --locked -p mycelium-cli --features iroh-sync
       - uses: actions/upload-artifact@v4
         with:
           name: mycelium-cli-linux-arm64
@@ -74,7 +74,7 @@ jobs:
       - name: Test launchd-bound software service adapter
         run: cargo test -p myceliumd software_service
       - name: Build release CLI for macOS qualification
-        run: cargo build --release --locked -p mycelium-cli
+        run: cargo build --release --locked -p mycelium-cli --features iroh-sync
       - uses: actions/upload-artifact@v4
         with:
           name: mycelium-cli-macos-arm64
