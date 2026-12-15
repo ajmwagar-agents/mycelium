@@ -101,12 +101,16 @@ def export_node(desc, name, workload, epoch):
         run([records_bin, "--root", str(records), "init"])
     append_payload = json.dumps({
         "entity_id": f"reservation-{workload}-{epoch}-{name}",
-        "kind": "mycelium.reservation.migration",
+        "kind": "record.put",
         "body": {
-            "workload": workload,
-            "node": name,
-            "epoch": epoch,
-            "owner": owner,
+            "schema_id": "mycelium.reservation.migration",
+            "schema_version": 1,
+            "fields": {
+                "workload": workload,
+                "node": name,
+                "epoch": epoch,
+                "owner": owner,
+            },
         },
     }) + "\n"
     run([records_bin, "--root", str(records), "append", "--book", "soil"], input=append_payload)
