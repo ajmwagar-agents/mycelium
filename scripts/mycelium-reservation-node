@@ -100,14 +100,16 @@ def export_node(desc, name, workload, epoch):
     if not (records / "records.sqlite3").exists():
         run([records_bin, "--root", str(records), "init"])
     append_payload = json.dumps({
+        "entity_id": f"reservation-{workload}-{epoch}-{name}",
         "kind": "mycelium.reservation.migration",
-        "workload": workload,
-        "node": name,
-        "epoch": epoch,
-        "owner": owner,
+        "body": {
+            "workload": workload,
+            "node": name,
+            "epoch": epoch,
+            "owner": owner,
+        },
     }) + "\n"
     run([records_bin, "--root", str(records), "append", "--book", "soil"], input=append_payload)
-    records_stat = run([records_bin, "--root", str(records), "stat", "--json"]) if (records / "records.sqlite3").exists() else None
 
     # Capture expected worktree/index state for independent target comparison.
     if (work / ".git").exists() or (work / ".git").is_file():
@@ -130,7 +132,6 @@ def export_node(desc, name, workload, epoch):
         "manifest": json.loads((evidence / "manifest.json").read_text()),
         "backup": json.loads((evidence / "backup.json").read_text()),
         "replica_verify": verify_json,
-        "records_stat": json.loads(records_stat.stdout) if records_stat and records_stat.stdout.strip().startswith("{") else records_stat.stdout if records_stat else None,
     }
     write_json(evidence / f"export-{workload}-{epoch}.json", receipt)
     print(json.dumps(receipt))
