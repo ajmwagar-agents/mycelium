@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Canonical node-side worker for the Pulse reservation migration executor.
+
+It only operates on one node's existing VFS, Records, exact-index backup, and
+Git worktree. Placement claims and epoch fencing stay in the main executor over
+the single canonical placement::Store file; this helper never creates a second
+registry.
+"""
+import base64
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run(cmd, **kw):
+    print("+", " ".join(map(str, cmd)), file=sys.stderr)
+    result = subprocess.run(cmd, text=True, capture_output=True, **kw)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({result.returncode}): {' '.join(map(str, cmd))}\n{result.stdout}\n{result.stderr}"
+        )
+    return result
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, value):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def node_config(desc, name):
+    node = desc["nodes"][name]
+    root = Path(node["root"])
+    return node, root
+
+
+def ssh_run(cfg, script, *args):
+    if not cfg.get("ssh"):
+        return run(["python3", "-", *map(str, args)], input=script)
+    # Use the same helper over SSH without shell interpolation of the script.
+    b64 = base64.b64encode(script.encode()).decode()
+    cmd = ["ssh", "-o", "BatchMode=yes", cfg["ssh"], "python3", "-c",
+           f"import base64;exec(base64.b64decode('{b64}'))", *map(str, args)]
+    return run(cmd)
+
+
+def ssh_cat(cfg, path):
+    cmd = ["ssh", "-o", "BatchMode=yes", cfg["ssh"], "cat", str(path)] if cfg.get("ssh") else ["cat", str(path)]
+    result = run(cmd)
+    return result.stdout.encode()
+
+
+def export_node(desc, name, workload, epoch):
+    node, root = node_config(desc, name)
+    vfsroot, cas = root / "vfsroot", root / "vfscas"
+    records, run_dir, evidence = root / "records", root / "run", root / "evidence"
+    for p in (vfsroot, cas, records, run_dir, evidence):
+        p.mkdir(parents=True, exist_ok=True)
+    work = run_dir / "work"
+    wtb = node["wtb_bin"]
+    vfs = node["vfs_bin"]
+    records_bin = node["records_bin"]
+    owner = desc["owner"]
+    node_id = node["node_id"]
+
+    # Exact staged-index + dirty-worktree backup into the existing VFS/CAS.
+    run([wtb, "backup", "--target", str(work), "--name", "worker",
+         "--vfs-root", str(vfsroot), "--cas", str(cas),
+         "--authorized-root", str(root), "--allow-node", node_id, "--allow-node",
+         desc["nodes"][desc["_peer_node"]]["node_id"], "--owner", owner,
+         "--out", str(evidence / "backup.json")])
+    run([wtb, "manifest", "--target", "worker", "--vfs-root", str(vfsroot), "--cas", str(cas),
+         "--out", str(evidence / "manifest.json")])
+    stat = run([vfs, "--root", str(vfsroot), "--cas", str(cas), "stat",
+                "backups/worker/latest.json", "--json"])
+    manifest_cid = json.loads(stat.stdout)["content_id"]
+
+    # Independent durability replica on this node.
+    replica_dir = root / "replica-cold"
+    replica_dir.mkdir(parents=True, exist_ok=True)
+    replica_name = f"{name}-cold"
+    listed = run([vfs, "--root", str(vfsroot), "--cas", str(cas), "replica", "list"])
+    if replica_name not in listed.stdout:
+        run([vfs, "--root", str(vfsroot), "--cas", str(cas), "replica", "add",
+             "--name", replica_name, "--path", str(replica_dir)])
+    run([vfs, "--root", str(vfsroot), "--cas", str(cas), "replica", "push", "--json"])
+    verify = run([vfs, "--root", str(vfsroot), "--cas", str(cas), "replica", "verify", "--json"])
+    verify_json = json.loads(verify.stdout)
+    if verify_json.get("failed") != 0 or verify_json.get("verified", 0) <= 0:
+        raise RuntimeError("source VFS replica verify failed")
+
+    # Records store is present and durable; target pulls it over native sync.
+    if not (records / "records.sqlite3").exists():
+        subprocess.run([records_bin, "--root", str(records), "init"], text=True, capture_output=True)
+    append_payload = json.dumps({
+        "entity_id": f"reservation-{workload}-{epoch}-{name}",
+        "kind": "record.put",
+        "body": {
+            "schema_id": "mycelium.reservation.migration",
+            "schema_version": 1,
+            "fields": {
+                "workload": workload,
+                "node": name,
+                "epoch": epoch,
+                "owner": owner,
+            },
+        },
+    }) + "\n"
+    run([records_bin, "--root", str(records), "append", "--book", "soil"], input=append_payload)
+
+    # Capture expected worktree/index state for independent target comparison.
+    if (work / ".git").exists() or (work / ".git").is_file():
+        status = run(["git", "-C", str(work), "status", "--porcelain=v1", "--untracked-files=all", "--no-renames"])
+        (evidence / "git_status.txt").write_text(status.stdout)
+        index = run(["git", "-C", str(work), "show", ":existing.txt"])
+        (evidence / "index_existing.txt").write_text(index.stdout)
+        wt = work / "existing.txt"
+        if wt.exists():
+            (evidence / "worktree_existing.txt").write_text(wt.read_text())
+    else:
+        raise RuntimeError(f"worktree is missing: {work}")
+
+    receipt = {
+        "schema": "mycelium.reservation-node-export/1",
+        "node": name,
+        "workload": workload,
+        "epoch": epoch,
+        "manifest_cid": manifest_cid,
+        "manifest": json.loads((evidence / "manifest.json").read_text()),
+        "backup": json.loads((evidence / "backup.json").read_text()),
+        "replica_verify": verify_json,
+    }
+    write_json(evidence / f"export-{workload}-{epoch}.json", receipt)
+    print(json.dumps(receipt))
+
+
+def import_node(desc, name, workload, epoch, source_name):
+    node, root = node_config(desc, name)
+    source, source_root = node_config(desc, source_name)
+    vfsroot, cas = root / "vfsroot", root / "vfscas"
+    records, run_dir, evidence = root / "records", root / "run", root / "evidence"
+    for p in (vfsroot, cas, records, run_dir, evidence):
+        p.mkdir(parents=True, exist_ok=True)
+    work = run_dir / "work"
+    wtb = node["wtb_bin"]
+    vfs = node["vfs_bin"]
+    records_bin = node["records_bin"]
+    owner = desc["owner"]
+    node_id = node["node_id"]
+    source_ssh = source["sync_ssh"]
+    source_vfs_bin = source.get("vfs_remote_bin", source["vfs_bin"])
+    source_records_bin = source["records_bin"]
+
+    sync = run([vfs, "--root", str(vfsroot), "--cas", str(cas), "--actor", node_id,
+                "sync", "pull", "--remote", source_ssh, "--remote-root", str(source_root / "vfsroot"),
+                "--remote-bin", source_vfs_bin, "--remote-role", "full"])
+    (evidence / "vfs_sync.json").write_text(sync.stdout)
+
+    subprocess.run([records_bin, "--root", str(records), "init"], text=True, capture_output=True)
+    rec_sync = run([records_bin, "--root", str(records), "sync", "--book", "soil",
+                    "--ssh", source_ssh, "--remote-root", str(source_root / "records"),
+                    "--remote-binary", source_records_bin])
+    (evidence / "records_sync.txt").write_text(rec_sync.stdout + rec_sync.stderr)
+
+    replica_dir = root / "replica-cold"
+    replica_dir.mkdir(parents=True, exist_ok=True)
+    replica_name = f"{name}-cold"
+    listed = run([vfs, "--root", str(vfsroot), "--cas", str(cas), "replica", "list"])
+    if replica_name not in listed.stdout:
+        run([vfs, "--root", str(vfsroot), "--cas", str(cas), "replica", "add",
+             "--name", replica_name, "--path", str(replica_dir)])
+    run([vfs, "--root", str(vfsroot), "--cas", str(cas), "replica", "push", "--json"])
+    verify = run([vfs, "--root", str(vfsroot), "--cas", str(cas), "replica", "verify", "--json"])
+    verify_json = json.loads(verify.stdout)
+    if verify_json.get("failed") != 0 or verify_json.get("verified", 0) <= 0:
+        raise RuntimeError("target VFS replica verify failed")
+
+    stat = run([vfs, "--root", str(vfsroot), "--cas", str(cas), "stat",
+                "backups/worker/latest.json", "--json"])
+    manifest_cid = json.loads(stat.stdout)["content_id"]
+    run([wtb, "restore", "--target", "worker", "--vfs-root", str(vfsroot), "--cas", str(cas),
+         "--destination", str(work), "--authorized-root", str(root), "--node", node_id,
+         "--apply-index", "--out", str(evidence / "restore.json")])
+    restore = json.loads((evidence / "restore.json").read_text())
+    if not restore.get("base_materialized") or not restore.get("bundle"):
+        raise RuntimeError("exact-index restore did not materialize base and bundle")
+    if restore.get("index_applied", 0) < 1:
+        raise RuntimeError("exact-index restore did not apply staged index entries")
+
+    # Fetch the source's expected worktree/index/status and compare byte-for-byte.
+    source_view = {"ssh": source.get("sync_ssh") or source.get("ssh")}
+    for fname in ("git_status.txt", "index_existing.txt", "worktree_existing.txt"):
+        (evidence / fname).write_bytes(ssh_cat(source_view, source_root / "evidence" / fname))
+    status = run(["git", "-C", str(work), "status", "--porcelain=v1", "--untracked-files=all", "--no-renames"])
+    (evidence / "git_status.target.txt").write_text(status.stdout)
+    index = run(["git", "-C", str(work), "show", ":existing.txt"])
+    (evidence / "index_existing.target.txt").write_text(index.stdout)
+    wt = work / "existing.txt"
+    if wt.exists():
+        (evidence / "worktree_existing.target.txt").write_text(wt.read_text())
+    for left, right in (
+        ("git_status.txt", "git_status.target.txt"),
+        ("index_existing.txt", "index_existing.target.txt"),
+        ("worktree_existing.txt", "worktree_existing.target.txt"),
+    ):
+        if (evidence / left).read_bytes() != (evidence / right).read_bytes():
+            raise RuntimeError(f"restored state mismatch for {left}")
+
+    receipt = {
+        "schema": "mycelium.reservation-node-import/1",
+        "node": name,
+        "source": source_name,
+        "workload": workload,
+        "epoch": epoch,
+        "manifest_cid": manifest_cid,
+        "replica_verify": verify_json,
+        "records_sync": rec_sync.stdout + rec_sync.stderr,
+        "restore": restore,
+        "exact_index_preserved": True,
+        "git_status": status.stdout,
+    }
+    write_json(evidence / f"import-{workload}-{epoch}.json", receipt)
+    print(json.dumps(receipt))
+
+
+def main():
+    if len(sys.argv) < 4:
+        raise SystemExit("usage: mycelium-reservation-node <export|import> <node> <base64-context>")
+    action, name, encoded = sys.argv[1], sys.argv[2], sys.argv[3]
+    ctx = json.loads(base64.b64decode(encoded))
+    desc = ctx["descriptor"]
+    if action == "export":
+        export_node(desc, name, ctx["workload"], ctx["epoch"])
+    elif action == "import":
+        import_node(desc, name, ctx["workload"], ctx["epoch"], ctx["source"])
+    else:
+        raise SystemExit(f"unknown action {action}")
+
+
+if __name__ == "__main__":
+    main()
