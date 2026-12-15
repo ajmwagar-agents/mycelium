@@ -196,8 +196,9 @@ def import_node(desc, name, workload, epoch, source_name):
         raise RuntimeError("exact-index restore did not apply staged index entries")
 
     # Fetch the source's expected worktree/index/status and compare byte-for-byte.
+    source_view = {"ssh": source.get("sync_ssh") or source.get("ssh")}
     for fname in ("git_status.txt", "index_existing.txt", "worktree_existing.txt"):
-        (evidence / fname).write_bytes(ssh_cat(source, source_root / "evidence" / fname))
+        (evidence / fname).write_bytes(ssh_cat(source_view, source_root / "evidence" / fname))
     status = run(["git", "-C", str(work), "status", "--porcelain=v1", "--untracked-files=all", "--no-renames"])
     (evidence / "git_status.target.txt").write_text(status.stdout)
     index = run(["git", "-C", str(work), "show", ":existing.txt"])
