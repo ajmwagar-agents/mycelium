@@ -228,6 +228,7 @@ impl Node {
 pub enum ProviderKind {
     Bob,
     Boat,
+    Runpod,
     Other,
 }
 
@@ -250,9 +251,11 @@ impl Authorization {
     }
 }
 
-/// A Bob dynamic-builder or Boat sandbox provider, bounded by an existing
-/// authorization. `simulated` capacity is a dry-run observation and spends
-/// nothing; it is the correct first step before any real provider is enabled.
+/// A Bob dynamic-builder, Boat sandbox, or RunPod GPU provider, bounded by an
+/// existing authorization. `simulated` capacity is a dry-run observation and
+/// spends nothing; it is the correct first step before any real provider is
+/// enabled. RunPod in particular must stay simulated until an explicit budget
+/// reference and TTL are approved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElasticSupplier {
     pub id: String,
@@ -2006,6 +2009,53 @@ mod tests {
             blocked.placement,
             Placement::Blocked(BlockReason::BudgetExhausted)
         );
+    }
+
+    #[test]
+    fn runpod_dry_run_spends_nothing_and_unapproved_runpod_is_blocked() {
+        let mut policy = policy();
+        policy.elastic = vec![ElasticSupplier::simulated(
+            "runpod-dryrun",
+            ProviderKind::Runpod,
+            1,
+        )];
+        let mut ledger = Ledger::new();
+        let burst = request("gpu-burst", Priority::Batch, vector(1, 1));
+        let decision = ledger.plan(101, &burst, &[], &policy).unwrap();
+        assert_eq!(
+            decision.placement,
+            Placement::Elastic {
+                supplier: "runpod-dryrun".into(),
+                provider: ProviderKind::Runpod,
+                simulated: true,
+                spend_units: 0,
+                ttl_secs: burst.ttl_secs,
+            }
+        );
+        ledger.commit(101, &burst, &decision, &policy).unwrap();
+        assert_eq!(
+            ledger.provider_usage("runpod-dryrun").unwrap().spent_units,
+            0
+        );
+
+        policy.elastic = vec![ElasticSupplier::authorized(
+            "runpod-unapproved",
+            ProviderKind::Runpod,
+            Authorization {
+                verified: false,
+                reference: "budget://not-approved".into(),
+                max_spend_units: 10,
+                max_ttl_secs: 600,
+            },
+            1,
+            1,
+        )];
+        let blocked = Ledger::new().plan(101, &burst, &[], &policy).unwrap();
+        assert_eq!(
+            blocked.placement,
+            Placement::Blocked(BlockReason::UnauthorizedElastic)
+        );
+        assert_eq!(blocked.spend_units, 0);
     }
 
     #[test]
