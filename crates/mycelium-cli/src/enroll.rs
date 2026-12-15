@@ -789,7 +789,7 @@ fn resolved_env(
 
 fn resolved_systemd(home: &Path) -> Result<String, ClientError> {
     let home = display(home)?;
-    Ok(format!("[Unit]\nDescription=Mycelium peer\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={home}/bin/mycelium _serve\nEnvironmentFile={home}/node.env\nRestart=always\nRestartSec=5\nNoNewPrivileges=true\nPrivateTmp=true\n\n[Install]\nWantedBy=default.target\n"))
+    Ok(format!("[Unit]\nDescription=Mycelium peer\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={home}/bin/mycelium _serve\nEnvironmentFile={home}/node.env\nRestart=always\nRestartSec=5\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n"))
 }
 
 fn resolved_launchd(
@@ -861,7 +861,7 @@ fn xml(value: &str) -> String {
 }
 
 fn systemd_unit() -> &'static str {
-    "[Unit]\nDescription=Mycelium peer\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=%h/.mycelium/bin/mycelium _serve\nEnvironment=MYCELIUM_HOME=%h/.mycelium\nEnvironmentFile=%h/.mycelium/node.env\nRestart=always\nRestartSec=5\nNoNewPrivileges=true\nPrivateTmp=true\n\n[Install]\nWantedBy=default.target\n"
+    "[Unit]\nDescription=Mycelium peer\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=%h/.mycelium/bin/mycelium _serve\nEnvironment=MYCELIUM_HOME=%h/.mycelium\nEnvironmentFile=%h/.mycelium/node.env\nRestart=always\nRestartSec=5\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n"
 }
 
 fn launchd_plist(
@@ -1175,5 +1175,20 @@ mod tests {
             systemd_start_commands(false)[0],
             &["--user", "daemon-reload"]
         );
+    }
+
+    #[test]
+    fn systemd_peer_units_do_not_hide_proc_for_software_service_checks() {
+        // The software activation adapter inspects /proc/<service-pid>/fd and
+        // /proc/<service-pid>/exe. A PrivateTmp mount namespace made those
+        // reads EACCES on Debian 13, causing healthy canary services to roll
+        // back repeatedly.
+        for unit in [
+            systemd_unit().to_string(),
+            resolved_systemd(Path::new("/state/mycelium")).unwrap(),
+        ] {
+            assert!(!unit.contains("PrivateTmp=true"));
+            assert!(unit.contains("NoNewPrivileges=true"));
+        }
     }
 }
