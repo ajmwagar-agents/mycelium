@@ -560,14 +560,22 @@ fn pid_executable(pid: &str) -> Result<PathBuf, Error> {
 }
 
 fn parse_launchd_print(output: &str) -> Result<(String, Option<u32>), Error> {
+    // `launchctl print` includes nested endpoint/process blocks that also have
+    // `state = active`. Only the first top-level state/pid belong to the job.
     let mut state = None;
     let mut pid = None;
     for line in output.lines() {
         let line = line.trim();
-        if let Some(value) = line.strip_prefix("state = ") {
-            state = Some(value.trim().to_string());
-        } else if let Some(value) = line.strip_prefix("pid = ") {
-            pid = value.trim().parse::<u32>().ok();
+        if state.is_none() {
+            if let Some(value) = line.strip_prefix("state = ") {
+                state = Some(value.trim().to_string());
+                continue;
+            }
+        }
+        if pid.is_none() {
+            if let Some(value) = line.strip_prefix("pid = ") {
+                pid = value.trim().parse::<u32>().ok();
+            }
         }
     }
     let state = state.ok_or("launchd service print lacked state")?;
@@ -1186,8 +1194,10 @@ mod tests {
         binding.unit = "dev.fpl.bad.plist".into();
         assert!(binding.validate().is_err());
         binding.unit = "dev.fpl.mycelium-canary-gitmycd".into();
-        let parsed =
-            parse_launchd_print("dev.fpl.x = {\n state = running\n pid = 4321\n}").unwrap();
+        let parsed = parse_launchd_print(
+            "dev.fpl.x = {\n state = running\n pid = 4321\n endpoints = {\n  state = active\n }\n}",
+        )
+        .unwrap();
         assert_eq!(parsed, ("running".into(), Some(4321)));
         assert!(parse_launchd_print("dev.fpl.x = {\n state = waiting\n}").is_ok());
         assert!(parse_launchd_print("no state here").is_err());
