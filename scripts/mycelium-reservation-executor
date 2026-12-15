@@ -76,7 +76,7 @@ def main():
     evidence = Path(desc.get("evidence_dir", str(home / "reservation-receipts"))) / workload
     evidence.mkdir(parents=True, exist_ok=True)
 
-    ttl = max(1, min(3600, int(deadline) - int(__import__("time").time())))
+    ttl = max(1, min(300, int(deadline) - int(__import__("time").time())))
     source_claim = placement(placement_bin, store, src_node["node_id"], "claim", desc, workload,
                              owner, source_epoch, ["--endpoint", src_node["endpoint"], "--ttl-secs", str(ttl)])
     ctx_source = {"descriptor": desc, "workload": workload, "epoch": source_epoch}
