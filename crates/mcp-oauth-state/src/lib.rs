@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -64,6 +64,15 @@ pub struct Config {
     /// existing service tokens authorize state calls without copying a new
     /// shared secret to every node.
     pub admin_hashes: Vec<String>,
+    /// Optional FPL Auth introspection endpoint for self-service Mycelium-only
+    /// admin bearer keys (`sk-mycelium-*`). Unset means static keys fail closed.
+    pub key_introspect_url: Option<String>,
+    /// Issuer/audience/resource expected on the FPL Auth introspection view.
+    pub key_issuer: String,
+    pub key_audience: String,
+    pub key_resource: String,
+    /// Revision of the Mycelium MCP consent catalog accepted for static keys.
+    pub key_consent_revision: u64,
 }
 
 impl Config {
@@ -84,6 +93,11 @@ impl Config {
             unibus_config: None,
             opaque: false,
             admin_hashes: Vec::new(),
+            key_introspect_url: None,
+            key_issuer: "https://sso.fpl.dev".into(),
+            key_audience: "mycelium-mcp".into(),
+            key_resource: "https://mcp.fpl.dev/mcp".into(),
+            key_consent_revision: 8,
         }
     }
 }
@@ -281,6 +295,8 @@ impl Engine {
             "mutations": self.mutations,
             "records_revision": watermark.revision,
             "records_count": watermark.records,
+            "key_introspection_configured": self.config.key_introspect_url.is_some(),
+            "key_audience": self.config.key_audience,
         })
     }
 
@@ -533,6 +549,14 @@ impl Engine {
 
     pub fn validate(&self, access_token: &str, required_scope: &str) -> Result<Value> {
         let token = bounded(access_token)?;
+        if token.starts_with("sk-mycelium-") {
+            return self.validate_mycelium_key(token, required_scope);
+        }
+        if token.starts_with("sk-fpl-") {
+            bail!(
+                "wrong token audience: Bifrost compatibility keys are not accepted by Mycelium MCP"
+            );
+        }
         let token_hash = hash(token);
         let record = self
             .store
@@ -598,8 +622,46 @@ impl Engine {
             "consent": record.fields.get("consent").cloned().unwrap_or(Value::Null),
             "consent_expires_at": record.fields.get("consent_expires_at").cloned().unwrap_or(Value::Null),
             "email": record.fields.get("email").cloned().unwrap_or(Value::Null),
+            "tenant": record.fields.get("tenant").cloned().unwrap_or(Value::Null),
             "expires_at": expires,
         }))
+    }
+
+    fn validate_mycelium_key(&self, token: &str, required_scope: &str) -> Result<Value> {
+        let url = self
+            .config
+            .key_introspect_url
+            .as_deref()
+            .context("mycelium key introspection is not configured")?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .build();
+        let response = match agent
+            .post(url)
+            .set("authorization", &format!("Bearer {token}"))
+            .set("content-type", "application/json")
+            .send_string("{}")
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
+                bail!("missing or invalid bearer token")
+            }
+            Err(error) => bail!("mycelium key introspection unavailable: {error}"),
+        };
+        ensure!(
+            response.status() == 200,
+            "mycelium key introspection returned status {}",
+            response.status()
+        );
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(256 * 1024)
+            .read_to_end(&mut bytes)
+            .context("read mycelium key introspection response")?;
+        let body: Value = serde_json::from_slice(&bytes)
+            .context("mycelium key introspection returned non-JSON")?;
+        parse_mycelium_key_view(&self.config, &body, required_scope, now())
     }
 
     pub fn revoke(&mut self, token: &str) -> Result<Value> {
@@ -878,6 +940,187 @@ pub fn import_legacy(config: &Config, state_paths: &[PathBuf]) -> Result<Value> 
         }
     }
     Ok(json!({"ok": true, "access": access, "refresh": refresh, "families": families}))
+}
+
+const MYCELIUM_KEY_SCOPES: &[&str] = &[
+    "mcp:read",
+    "mcp:dispatch",
+    "mcp:interrupt",
+    "mcp:tasks:write",
+    "mcp:tasks:sensitive",
+];
+
+fn bounded_field<'a>(body: &'a Value, name: &str, max: usize) -> Result<&'a str> {
+    let value = body
+        .get(name)
+        .and_then(Value::as_str)
+        .with_context(|| format!("mycelium key view is missing {name}"))?;
+    ensure!(
+        !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control),
+        "mycelium key view has invalid {name}"
+    );
+    Ok(value)
+}
+
+fn parse_mycelium_key_view(
+    config: &Config,
+    body: &Value,
+    required_scope: &str,
+    now: u64,
+) -> Result<Value> {
+    ensure!(
+        body.get("active").and_then(Value::as_bool) == Some(true),
+        "mycelium key is inactive"
+    );
+    if let Some(status) = body.get("status").and_then(Value::as_str) {
+        ensure!(status == "active", "mycelium key status is {status}");
+    }
+    let aud = bounded_field(body, "aud", 128)?;
+    ensure!(aud == config.key_audience, "wrong token audience");
+    let iss = bounded_field(body, "iss", 256)?.trim_end_matches('/');
+    ensure!(
+        iss == config.key_issuer.trim_end_matches('/'),
+        "wrong token issuer"
+    );
+    let resource = bounded_field(body, "resource", 256)?;
+    ensure!(resource == config.key_resource, "wrong token resource");
+    let key_id = bounded_field(body, "key_id", 128)?;
+    let email = bounded_field(body, "email", 254)?;
+    let subject = bounded_field(body, "sub", 256)?;
+    let client_id = bounded_field(body, "client_id", 256)?;
+    let device_id = bounded_field(body, "device_id", 128)?;
+    let company_id = bounded_field(body, "company_id", 128)?;
+    let project_id = bounded_field(body, "project_id", 160)?;
+    let tenant = bounded_field(body, "tenant", 128)?;
+    ensure!(
+        tenant == company_id,
+        "mycelium key tenant is not its company binding"
+    );
+    if let Some(tenants) = body.get("tenants").and_then(Value::as_array) {
+        ensure!(
+            tenants.len() == 1 && tenants[0].as_str() == Some(tenant),
+            "mycelium key tenants are not its explicit company binding"
+        );
+    }
+    let expires_at = body
+        .get("expires_at")
+        .and_then(Value::as_u64)
+        .context("mycelium key view is missing expires_at")?;
+    ensure!(expires_at > now, "mycelium key expired");
+    let scopes = body
+        .get("scopes")
+        .and_then(Value::as_array)
+        .context("mycelium key view is missing scopes")?;
+    ensure!(
+        !scopes.is_empty() && scopes.len() <= MYCELIUM_KEY_SCOPES.len(),
+        "mycelium key scopes are invalid"
+    );
+    let mut normalized_scopes = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        let scope = scope
+            .as_str()
+            .filter(|scope| MYCELIUM_KEY_SCOPES.contains(scope))
+            .context("mycelium key contains an unsupported scope")?;
+        ensure!(
+            !normalized_scopes.iter().any(|existing| existing == scope),
+            "mycelium key contains duplicate scopes"
+        );
+        normalized_scopes.push(scope.to_owned());
+    }
+    if let Some(scope_text) = body.get("scope").and_then(Value::as_str) {
+        ensure!(
+            scope_text.split_whitespace().collect::<Vec<_>>() == normalized_scopes,
+            "mycelium key scope string does not match its scope list"
+        );
+    }
+    ensure!(
+        normalized_scopes
+            .iter()
+            .any(|scope| scope == required_scope),
+        "insufficient_scope"
+    );
+    let revision = body
+        .get("consent_revision")
+        .and_then(Value::as_u64)
+        .context("mycelium key view is missing consent_revision")?;
+    ensure!(
+        revision == config.key_consent_revision,
+        "consent_revision_mismatch: reauthorize the Mycelium key"
+    );
+    let consent = body
+        .get("consent")
+        .and_then(Value::as_array)
+        .context("mycelium key view is missing consent")?;
+    ensure!(!consent.is_empty(), "mycelium key consent is empty");
+    for entry in consent {
+        let resource = entry
+            .get("resource")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && value.len() <= 128)
+            .context("mycelium key consent has an invalid resource")?;
+        let _ = resource;
+        ensure!(
+            entry
+                .get("revision")
+                .and_then(Value::as_u64)
+                .is_some_and(|value| value == config.key_consent_revision),
+            "consent_revision_mismatch: reauthorize the Mycelium key"
+        );
+        let operations = entry
+            .get("operations")
+            .and_then(Value::as_array)
+            .context("mycelium key consent is missing operations")?;
+        ensure!(
+            !operations.is_empty()
+                && operations.len() <= 256
+                && operations.iter().all(|operation| {
+                    operation
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty() && value.len() <= 128)
+                }),
+            "mycelium key consent has invalid operations"
+        );
+    }
+    let consent_expires_at = body
+        .get("consent_expires_at")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    ensure!(
+        consent_expires_at > now,
+        "consent_expired: reauthorize the Mycelium key"
+    );
+    let preset = body
+        .get("preset")
+        .and_then(Value::as_str)
+        .unwrap_or("scoped");
+    ensure!(
+        matches!(preset, "scoped" | "full_admin"),
+        "mycelium key preset is invalid"
+    );
+    Ok(json!({
+        "valid": true,
+        "subject": subject,
+        "client_id": client_id,
+        "issuer": iss,
+        "audience": config.audience,
+        "family_id": format!("fpl-auth-mycelium-key:{key_id}"),
+        "scopes": normalized_scopes,
+        "scope": normalized_scopes.join(" "),
+        "consent": consent,
+        "consent_expires_at": consent_expires_at,
+        "consent_revision": config.key_consent_revision,
+        "email": email,
+        "expires_at": expires_at,
+        "tenant": tenant,
+        "tenants": [tenant],
+        "device_id": device_id,
+        "company_id": company_id,
+        "project_id": project_id,
+        "key_id": key_id,
+        "preset": preset,
+        "credential_kind": "mycelium_admin_key",
+        "method": "fpl-auth-key",
+    }))
 }
 
 fn load_key(secrets: &dyn SecretSource, config: &Config) -> Result<KeyView> {
@@ -1161,5 +1404,158 @@ mod tests {
         let mut config = Config::new(dir.path(), "second");
         config.access_ttl = 60;
         assert!(Authority::open(config, Box::new(secrets)).is_err());
+    }
+    fn mycelium_key_view(now: u64) -> Value {
+        json!({
+            "active": true,
+            "status": "active",
+            "aud": "mycelium-mcp",
+            "iss": "https://sso.fpl.dev",
+            "resource": "https://mcp.fpl.dev/mcp",
+            "sub": "subject-fixture",
+            "email": "fixture@example.invalid",
+            "key_id": "fixture-key-id",
+            "label": "fixture key",
+            "client_id": "fpl-auth-mycelium-key:fixture-key-id",
+            "device_id": "fixture-desktop",
+            "company_id": "fixture-company",
+            "project_id": "fixture-company:project",
+            "tenant": "fixture-company",
+            "tenants": ["fixture-company"],
+            "preset": "full_admin",
+            "scope": "mcp:read mcp:dispatch mcp:interrupt mcp:tasks:write mcp:tasks:sensitive",
+            "scopes": ["mcp:read", "mcp:dispatch", "mcp:interrupt", "mcp:tasks:write", "mcp:tasks:sensitive"],
+            "consent": [{"resource": "identity", "operations": ["whoami"], "revision": 8}],
+            "consent_revision": 8,
+            "consent_expires_at": now + 600,
+            "expires_at": now + 600,
+        })
+    }
+
+    #[test]
+    fn static_mycelium_key_requires_live_verified_view_and_explicit_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(dir.path(), "static-key-test");
+        config.opaque = true;
+        let now = now();
+        let view =
+            parse_mycelium_key_view(&config, &mycelium_key_view(now), "mcp:read", now).unwrap();
+        assert_eq!(view["valid"], true);
+        assert_eq!(view["audience"], "https://mcp.fpl.dev/mcp");
+        assert_eq!(view["tenant"], "fixture-company");
+        assert_eq!(view["device_id"], "fixture-desktop");
+        assert_eq!(view["project_id"], "fixture-company:project");
+        assert_eq!(view["credential_kind"], "mycelium_admin_key");
+
+        let mut wrong_audience = mycelium_key_view(now);
+        wrong_audience["aud"] = json!("bifrost");
+        assert!(parse_mycelium_key_view(&config, &wrong_audience, "mcp:read", now).is_err());
+
+        let mut wrong_resource = mycelium_key_view(now);
+        wrong_resource["resource"] = json!("https://ai.fpl.dev/mcp");
+        assert!(parse_mycelium_key_view(&config, &wrong_resource, "mcp:read", now).is_err());
+
+        let mut no_binding = mycelium_key_view(now);
+        no_binding["project_id"] = json!("");
+        assert!(parse_mycelium_key_view(&config, &no_binding, "mcp:read", now).is_err());
+
+        let mut expired = mycelium_key_view(now);
+        expired["expires_at"] = json!(now - 1);
+        assert!(parse_mycelium_key_view(&config, &expired, "mcp:read", now).is_err());
+
+        let mut revoked = mycelium_key_view(now);
+        revoked["active"] = json!(false);
+        revoked["status"] = json!("revoked");
+        assert!(parse_mycelium_key_view(&config, &revoked, "mcp:read", now).is_err());
+
+        let mut old_consent = mycelium_key_view(now);
+        old_consent["consent_revision"] = json!(7);
+        assert!(parse_mycelium_key_view(&config, &old_consent, "mcp:read", now).is_err());
+
+        assert!(parse_mycelium_key_view(
+            &config,
+            &mycelium_key_view(now),
+            "mcp:tasks:sensitive",
+            now
+        )
+        .is_ok());
+        let mut read_only = mycelium_key_view(now);
+        read_only["scopes"] = json!(["mcp:read"]);
+        read_only["scope"] = json!("mcp:read");
+        let error = parse_mycelium_key_view(&config, &read_only, "mcp:tasks:sensitive", now)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("insufficient_scope"), "{error}");
+    }
+
+    #[test]
+    fn authority_static_key_validation_uses_external_introspection_and_rejects_bifrost() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let now = now();
+        let body = serde_json::to_vec(&mycelium_key_view(now)).unwrap();
+        let expected = "Bearer sk-mycelium-fixture-token";
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let size = stream.read(&mut chunk).unwrap();
+                if size == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..size]);
+            }
+            let text = String::from_utf8_lossy(&request);
+            assert!(
+                text.to_ascii_lowercase()
+                    .contains(&expected.to_ascii_lowercase()),
+                "{text}"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(StaticSecrets::new("", "admin-fixture"));
+        let mut config = Config::new(dir.path(), "static-key-http-test");
+        config.opaque = true;
+        config.key_introspect_url = Some(format!("http://{address}/api/mycelium/keys/introspect"));
+        let authority = Authority::open(config, Box::new(secrets)).unwrap();
+        let view = authority
+            .validate("sk-mycelium-fixture-token", "mcp:read")
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(view["valid"], true);
+        assert_eq!(view["audience"], "https://mcp.fpl.dev/mcp");
+        assert_eq!(view["issuer"], "https://sso.fpl.dev");
+        let bifrost_error = authority
+            .validate("sk-fpl-fixture.key", "mcp:read")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bifrost_error.contains("wrong token audience"),
+            "{bifrost_error}"
+        );
+        let missing_dir = tempfile::tempdir().unwrap();
+        let mut missing = Config::new(missing_dir.path(), "missing-key-config");
+        missing.opaque = true;
+        let missing_config = Authority::open(
+            missing,
+            Box::new(Arc::new(StaticSecrets::new("", "admin-fixture"))),
+        )
+        .unwrap();
+        assert!(missing_config
+            .validate("sk-mycelium-fixture-token", "mcp:read")
+            .is_err());
     }
 }

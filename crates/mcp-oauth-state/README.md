@@ -58,6 +58,13 @@ when it is unavailable. They never keep a second token or grant store.
   configured; the previous public key stays in JWKS during rotation.
 - Internal service auth may use `--admin-token-sha256` with existing service
   token hashes. No new shared secret has to be copied to every node.
+- Self-service Mycelium-only admin keys (`sk-mycelium-*`) are verified live at
+  use time through FPL Auth introspection, never stored in Records, and never
+  accepted as Bifrost keys (`sk-fpl-*`). Validation requires the exact Mycelium
+  key audience/resource, issuer, explicit Desktop/company/project bindings,
+  bounded scopes, current consent revision, and an unexpired consent/key. If no
+  introspection URL is configured, static keys fail closed; OAuth behavior is
+  unchanged.
 - The follower requires the admin credential and has no local state. It does not
   synthesize a fallback authority.
 - `--import-state FILE` migrates redacted legacy gateway state: token hashes and
@@ -96,7 +103,8 @@ mcp-oauth-state \
   --listen 127.0.0.1:18831 \
   --geode-socket ~/.geode/geode.sock \
   --key-ref geode://mcp/oauth/signing-key --key-purpose oauth2.id \
-  --admin-ref geode://mcp/oauth/state-admin --admin-purpose mcp.invoke
+  --admin-ref geode://mcp/oauth/state-admin --admin-purpose mcp.invoke \
+  --mycelium-key-introspect-url https://sso.fpl.dev/api/mycelium/keys/introspect
 ```
 
 Opaque production mode (no signing key; existing service token hashes):
@@ -149,10 +157,11 @@ new JWT after rotation              kid = new key; validate via follower passes
 old access after rotation           still validates (hash authority)
 ```
 
-Rust tests: `cargo test -p mcp-oauth-state` -> **4 passed, 0 failed**. They cover
-issue/validate/refresh/revoke, concurrent refresh single-winner, restart with
-epoch advance and key rotation/JWKS overlap, and refusal of a second authority
-lock.
+Rust tests cover issue/validate/refresh/revoke, concurrent refresh
+single-winner, restart with epoch advance and key rotation/JWKS overlap,
+refusal of a second authority lock, and static FPL Auth Mycelium key validation
+with audience/resource/binding/scope/expiry/consent/revocation denials plus
+Bifrost-key rejection and fail-closed unconfigured introspection.
 
 ## Remaining blockers / owner actions
 

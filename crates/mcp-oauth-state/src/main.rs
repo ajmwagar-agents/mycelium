@@ -34,6 +34,10 @@ fn run() -> Result<()> {
     config.unibus_config = args.unibus_config.clone();
     config.opaque = args.opaque;
     config.admin_hashes = args.admin_hashes.clone();
+    config.key_introspect_url = args.key_introspect_url.clone();
+    config.key_issuer = args.key_issuer.clone();
+    config.key_audience = args.key_audience.clone();
+    config.key_resource = args.key_resource.clone();
     if !args.import_states.is_empty() {
         let summary = mcp_oauth_state::import_legacy(&config, &args.import_states)?;
         println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -254,6 +258,10 @@ struct Args {
     opaque: bool,
     admin_hashes: Vec<String>,
     import_states: Vec<PathBuf>,
+    key_introspect_url: Option<String>,
+    key_issuer: String,
+    key_audience: String,
+    key_resource: String,
 }
 
 impl Args {
@@ -280,6 +288,10 @@ impl Args {
             opaque: false,
             admin_hashes: Vec::new(),
             import_states: Vec::new(),
+            key_introspect_url: None,
+            key_issuer: "https://sso.fpl.dev".into(),
+            key_audience: "mycelium-mcp".into(),
+            key_resource: "https://mcp.fpl.dev/mcp".into(),
         };
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -309,8 +321,14 @@ impl Args {
                 "--opaque-tokens" => args.opaque = true,
                 "--admin-token-sha256" => args.admin_hashes.push(val("--admin-token-sha256")?),
                 "--import-state" => args.import_states.push(val("--import-state")?.into()),
+                "--mycelium-key-introspect-url" => {
+                    args.key_introspect_url = Some(val("--mycelium-key-introspect-url")?)
+                }
+                "--mycelium-key-issuer" => args.key_issuer = val("--mycelium-key-issuer")?,
+                "--mycelium-key-audience" => args.key_audience = val("--mycelium-key-audience")?,
+                "--mycelium-key-resource" => args.key_resource = val("--mycelium-key-resource")?,
                 "-h" | "--help" => {
-                    println!("usage: mcp-oauth-state [--records-root DIR] [--listen ADDR] [--upstream URL] [--geode-socket PATH] [--key-ref REF] [--admin-ref REF] [--admin-token-file FILE] [--opaque-tokens] [--admin-token-sha256 HEX]... [--import-state FILE]... [--unibus-config FILE]");
+                    println!("usage: mcp-oauth-state [--records-root DIR] [--listen ADDR] [--upstream URL] [--geode-socket PATH] [--key-ref REF] [--admin-ref REF] [--admin-token-file FILE] [--opaque-tokens] [--admin-token-sha256 HEX]... [--import-state FILE]... [--unibus-config FILE] [--mycelium-key-introspect-url URL] [--mycelium-key-issuer URL] [--mycelium-key-audience NAME] [--mycelium-key-resource URL]");
                     std::process::exit(0);
                 }
                 other => bail!("unknown argument {other}"),
