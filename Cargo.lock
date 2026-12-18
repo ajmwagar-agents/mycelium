@@ -1792,6 +1792,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "geode-connectors"
+version = "0.1.4"
+dependencies = [
+ "base64 0.22.1",
+ "geode",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+ "zeroize",
+]
+
+[[package]]
 name = "geode-oauth"
 version = "0.1.4"
 dependencies = [
@@ -1856,6 +1872,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "geode",
+ "geode-connectors",
  "libc",
  "rand_core 0.6.4",
  "serde",
@@ -6200,6 +6217,8 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "url",
  "webpki-roots 0.26.11",
 ]

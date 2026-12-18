@@ -27,6 +27,9 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use geode::{FileBackend, GeodeRef, NewCredential, Purpose, SecretBytes, Store};
+use geode_connectors::{
+    ConnectorBroker, ConnectorStatus, DelegationVerifier, FplAuthClient, GitHubAdapter,
+};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +43,96 @@ enum Request {
         purpose: String,
         ttl_ms: u64,
     },
+    ConnectorStatus {
+        delegation: String,
+    },
+    ConnectorList {
+        delegation: String,
+    },
+    ConnectorInvoke {
+        delegation: String,
+        provider: String,
+        operation: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectorConfigFile {
+    fpl_auth_url: String,
+    #[serde(default = "default_secret_env")]
+    credential_client_secret_env: String,
+    #[serde(default = "default_github_api_url")]
+    github_api_url: String,
+    /// Trusted gateway issuer expected in the signed delegation `iss` claim.
+    delegation_issuer: String,
+    /// Audience expected in the signed delegation `aud` claim.
+    delegation_audience: String,
+    /// Geode reference to the shared HMAC verification secret. The secret is
+    /// leased from the canonical store at startup; it is never read from a
+    /// caller-authored file or plain configuration.
+    delegation_secret_ref: String,
+    delegation_secret_purpose: String,
+    #[serde(default = "default_delegation_max_ttl")]
+    delegation_max_ttl_secs: u64,
+}
+
+fn default_secret_env() -> String {
+    "FPL_AUTH_CREDENTIAL_CLIENT_SECRET".into()
+}
+
+fn default_github_api_url() -> String {
+    "https://api.github.com".into()
+}
+
+fn default_delegation_max_ttl() -> u64 {
+    300
+}
+
+fn build_connectors(path: &Path, store: &Store<FileBackend>) -> Result<ConnectorBroker> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read connector config {}", path.display()))?;
+    let config: ConnectorConfigFile = serde_json::from_str(&text)
+        .with_context(|| format!("parse connector config {}", path.display()))?;
+    let secret = std::env::var(&config.credential_client_secret_env).with_context(|| {
+        format!(
+            "connector credential secret env {} is required",
+            config.credential_client_secret_env
+        )
+    })?;
+    if secret.trim().is_empty() {
+        bail!(
+            "connector credential secret env {} is empty",
+            config.credential_client_secret_env
+        );
+    }
+    let delegation_ref = GeodeRef::parse(&config.delegation_secret_ref)
+        .context("parsing connector delegation secret reference")?;
+    let delegation_purpose = Purpose::parse(&config.delegation_secret_purpose)
+        .context("parsing connector delegation secret purpose")?;
+    let lease = store
+        .lease(
+            &delegation_ref,
+            &delegation_purpose,
+            Duration::from_secs(60),
+        )
+        .context("leasing connector delegation verification secret from geode store")?;
+    let delegation_secret = SecretBytes::from(lease.expose()?.to_vec());
+    let verifier = DelegationVerifier::new(
+        delegation_secret,
+        config.delegation_issuer,
+        config.delegation_audience,
+        config.delegation_max_ttl_secs,
+    )
+    .map_err(|error| anyhow::anyhow!("invalid connector delegation verifier: {error}"))?;
+    let source = FplAuthClient::new(config.fpl_auth_url, secret);
+    Ok(ConnectorBroker::new(Box::new(source))
+        .with_delegation_verifier(verifier)
+        .with_provider(Box::new(GitHubAdapter::new(config.github_api_url))))
 }
 
 #[derive(Debug, Serialize)]
@@ -50,7 +143,24 @@ struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+impl Response {
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            secret_b64: None,
+            expires_at: None,
+            status: None,
+            payload: None,
+            error: Some(message.into()),
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -81,6 +191,12 @@ fn main() -> Result<()> {
         eprintln!("geoded: stored {reference}");
         return Ok(());
     }
+    let connectors = options
+        .connector_config
+        .as_deref()
+        .map(|path| build_connectors(path, &store))
+        .transpose()?
+        .map(Arc::new);
     let listener = bind_socket(&options.socket)?;
     eprintln!(
         "geoded: listening on {} (store {}, backend {})",
@@ -92,8 +208,9 @@ fn main() -> Result<()> {
         match connection {
             Ok(stream) => {
                 let store = Arc::clone(&store);
+                let connectors = connectors.as_ref().map(Arc::clone);
                 std::thread::spawn(move || {
-                    if let Err(error) = handle(stream, &store) {
+                    if let Err(error) = handle(stream, &store, connectors.as_deref()) {
                         eprintln!("geoded: connection error: {error:#}");
                     }
                 });
@@ -104,18 +221,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn handle(stream: UnixStream, store: &Store<FileBackend>) -> Result<()> {
+fn handle(
+    stream: UnixStream,
+    store: &Store<FileBackend>,
+    connectors: Option<&ConnectorBroker>,
+) -> Result<()> {
     let uid = peer_uid(&stream).context("read peer credentials")?;
     if uid != unsafe { libc::getuid() } {
-        write_response(
-            &stream,
-            &Response {
-                ok: false,
-                secret_b64: None,
-                expires_at: None,
-                error: Some("peer uid is not the owner".into()),
-            },
-        )?;
+        write_response(&stream, &Response::error("peer uid is not the owner"))?;
         bail!("denied peer uid {uid}");
     }
     let mut line = String::new();
@@ -133,29 +246,137 @@ fn handle(stream: UnixStream, store: &Store<FileBackend>) -> Result<()> {
         Err(error) => {
             write_response(
                 &stream,
-                &Response {
-                    ok: false,
-                    secret_b64: None,
-                    expires_at: None,
-                    error: Some(format!("invalid request: {error}")),
-                },
+                &Response::error(format!("invalid request: {error}")),
             )?;
             return Ok(());
         }
     };
-    let response = lease(store, request);
+    let response = dispatch(store, connectors, request);
     if response.ok {
-        eprintln!("geoded: issued lease");
+        eprintln!("geoded: request ok");
+    } else {
+        eprintln!("geoded: request denied status={:?}", response.status);
     }
     write_response(&stream, &response)
 }
 
+fn dispatch(
+    store: &Store<FileBackend>,
+    connectors: Option<&ConnectorBroker>,
+    request: Request,
+) -> Response {
+    match request {
+        Request::Lease { .. } => lease(store, request),
+        Request::ConnectorStatus { delegation } => connector_response(connectors, |broker| {
+            let list = broker.list(&delegation)?;
+            Ok(serde_json::json!({
+                "schema_version": geode_connectors::CONNECTOR_SCHEMA_VERSION,
+                "status": list.status.as_str(),
+                "connection": list.connection.as_ref().map(|connection| serde_json::json!({
+                    "provider": connection.provider,
+                    "status": connection.status.as_str(),
+                    "connection_id": connection.connection_id,
+                    "provider_subject": connection.provider_subject,
+                    "username": connection.username,
+                    "owner_kind": connection.owner_kind,
+                    "owner_id": connection.owner_id,
+                    "grant": connection.grant,
+                    "scopes": connection.scopes,
+                })),
+                "capabilities": list.tools,
+            }))
+        }),
+        Request::ConnectorList { delegation } => connector_response(connectors, |broker| {
+            let list = broker.list(&delegation)?;
+            Ok(serde_json::json!({
+                "schema_version": geode_connectors::CONNECTOR_SCHEMA_VERSION,
+                "capability_revision": geode_connectors::CONNECTOR_CAPABILITY_REVISION,
+                "status": list.status.as_str(),
+                "connection": list.connection.as_ref().map(|connection| serde_json::json!({
+                    "provider": connection.provider,
+                    "status": connection.status.as_str(),
+                    "connection_id": connection.connection_id,
+                    "provider_subject": connection.provider_subject,
+                    "username": connection.username,
+                    "owner_kind": connection.owner_kind,
+                    "owner_id": connection.owner_id,
+                    "grant": connection.grant,
+                    "scopes": connection.scopes,
+                })),
+                "tools": list.tools,
+            }))
+        }),
+        Request::ConnectorInvoke {
+            delegation,
+            provider,
+            operation,
+            arguments,
+            idempotency_key,
+        } => connector_response(connectors, |broker| {
+            let result = broker.invoke(
+                &delegation,
+                &provider,
+                &operation,
+                &arguments,
+                idempotency_key.as_deref(),
+            )?;
+            Ok(serde_json::json!({
+                "schema_version": geode_connectors::CONNECTOR_SCHEMA_VERSION,
+                "status": result.status.as_str(),
+                "provider": result.provider,
+                "operation": result.operation,
+                "data": result.data,
+                "replayed": result.replayed,
+            }))
+        }),
+    }
+}
+
+fn connector_response(
+    connectors: Option<&ConnectorBroker>,
+    call: impl FnOnce(
+        &ConnectorBroker,
+    ) -> std::result::Result<serde_json::Value, geode_connectors::ConnectorError>,
+) -> Response {
+    let Some(broker) = connectors else {
+        return Response {
+            ok: false,
+            secret_b64: None,
+            expires_at: None,
+            status: Some(ConnectorStatus::Unauthorized.as_str().to_owned()),
+            payload: None,
+            error: Some("connectors are not configured on this geode broker".into()),
+        };
+    };
+    match call(broker) {
+        Ok(payload) => Response {
+            ok: true,
+            secret_b64: None,
+            expires_at: None,
+            status: Some("connected".into()),
+            payload: Some(payload),
+            error: None,
+        },
+        Err(error) => Response {
+            ok: false,
+            secret_b64: None,
+            expires_at: None,
+            status: Some(error.status_name().to_owned()),
+            payload: None,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
 fn lease(store: &Store<FileBackend>, request: Request) -> Response {
-    let Request::Lease {
-        reference,
-        purpose,
-        ttl_ms,
-    } = request;
+    let (reference, purpose, ttl_ms) = match request {
+        Request::Lease {
+            reference,
+            purpose,
+            ttl_ms,
+        } => (reference, purpose, ttl_ms),
+        _ => return Response::error("connector request reached lease handler"),
+    };
     let result = (|| -> Result<String> {
         let reference = GeodeRef::parse(&reference)?;
         let purpose = Purpose::parse(purpose)?;
@@ -171,14 +392,11 @@ fn lease(store: &Store<FileBackend>, request: Request) -> Response {
             ok: true,
             secret_b64: Some(secret_b64),
             expires_at: None,
+            status: None,
+            payload: None,
             error: None,
         },
-        Err(error) => Response {
-            ok: false,
-            secret_b64: None,
-            expires_at: None,
-            error: Some(error.to_string()),
-        },
+        Err(error) => Response::error(error.to_string()),
     }
 }
 
@@ -197,6 +415,7 @@ struct Options {
     init: bool,
     put: Option<String>,
     purpose: Option<String>,
+    connector_config: Option<PathBuf>,
 }
 
 impl Options {
@@ -208,6 +427,7 @@ impl Options {
             init: false,
             put: None,
             purpose: None,
+            connector_config: std::env::var_os("GEODE_CONNECTOR_CONFIG").map(PathBuf::from),
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -218,6 +438,9 @@ impl Options {
                 "--init" => options.init = true,
                 "--put" => options.put = Some(next(&mut args, "--put")?),
                 "--purpose" => options.purpose = Some(next(&mut args, "--purpose")?),
+                "--connector-config" => {
+                    options.connector_config = Some(next(&mut args, "--connector-config")?.into())
+                }
                 other => bail!("unknown argument {other}"),
             }
         }

@@ -9,6 +9,7 @@ description = "Owner-only geode broker over a Unix socket"
 anyhow = "1"
 base64.workspace = true
 geode = { path = "../geode" }
+geode-connectors = { path = "../geode-connectors" }
 libc = "0.2"
 rand_core.workspace = true
 serde.workspace = true
