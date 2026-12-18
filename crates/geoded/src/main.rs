@@ -1,14 +1,17 @@
 //! Owner-only geode broker.
 //!
 //! `geoded` holds an encrypted `FileBackend`, listens on a Unix socket, and
-//! leases secrets only to processes with the same UID. It is read-only over the
-//! socket: storing/rotating/deleting is an operator action, not a client verb.
+//! leases or stores secrets only for processes with the same UID. The socket is
+//! owner-only; storing is an explicit operator action with a named purpose, not
+//! an unauthenticated client verb.
 //!
 //! Protocol: one JSON request per connection, newline-terminated.
 //!
 //! ```json
 //! {"op":"lease","reference":"geode://mail/work/imap","purpose":"mail.connect","ttl_ms":5000}
 //! {"ok":true,"secret_b64":"...","expires_at":1793833200}
+//! {"op":"store","reference":"geode://fungos/command-code-goat/key","purpose":"commandcode.goat","secret_b64":"...","label":"Command Code GOAT"}
+//! {"ok":true,"handle":"geode://fungos/command-code-goat/key","rotated":false,"metadata":{...}}
 //! {"ok":false,"error":"..."}
 //! ```
 //!
@@ -26,7 +29,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use geode::{FileBackend, GeodeRef, NewCredential, Purpose, SecretBytes, Store};
+use geode::{FileBackend, GeodeRef, NewCredential, Purpose, SecretBytes, SecretMeta, Store};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +43,13 @@ enum Request {
         purpose: String,
         ttl_ms: u64,
     },
+    Store {
+        reference: String,
+        purpose: String,
+        secret_b64: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -50,7 +60,27 @@ struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<SecretMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+impl Response {
+    fn denied(error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            secret_b64: None,
+            expires_at: None,
+            handle: None,
+            rotated: None,
+            metadata: None,
+            error: Some(error.into()),
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -107,15 +137,7 @@ fn main() -> Result<()> {
 fn handle(stream: UnixStream, store: &Store<FileBackend>) -> Result<()> {
     let uid = peer_uid(&stream).context("read peer credentials")?;
     if uid != unsafe { libc::getuid() } {
-        write_response(
-            &stream,
-            &Response {
-                ok: false,
-                secret_b64: None,
-                expires_at: None,
-                error: Some("peer uid is not the owner".into()),
-            },
-        )?;
+        write_response(&stream, &Response::denied("peer uid is not the owner"))?;
         bail!("denied peer uid {uid}");
     }
     let mut line = String::new();
@@ -133,19 +155,17 @@ fn handle(stream: UnixStream, store: &Store<FileBackend>) -> Result<()> {
         Err(error) => {
             write_response(
                 &stream,
-                &Response {
-                    ok: false,
-                    secret_b64: None,
-                    expires_at: None,
-                    error: Some(format!("invalid request: {error}")),
-                },
+                &Response::denied(format!("invalid request: {error}")),
             )?;
             return Ok(());
         }
     };
-    let response = lease(store, request);
+    let (response, action) = match request {
+        Request::Lease { .. } => (lease(store, request), "issued lease"),
+        Request::Store { .. } => (store_credential(store, request), "stored credential"),
+    };
     if response.ok {
-        eprintln!("geoded: issued lease");
+        eprintln!("geoded: {action}");
     }
     write_response(&stream, &response)
 }
@@ -155,7 +175,10 @@ fn lease(store: &Store<FileBackend>, request: Request) -> Response {
         reference,
         purpose,
         ttl_ms,
-    } = request;
+    } = request
+    else {
+        return Response::denied("lease handler received a non-lease request");
+    };
     let result = (|| -> Result<String> {
         let reference = GeodeRef::parse(&reference)?;
         let purpose = Purpose::parse(purpose)?;
@@ -171,14 +194,62 @@ fn lease(store: &Store<FileBackend>, request: Request) -> Response {
             ok: true,
             secret_b64: Some(secret_b64),
             expires_at: None,
+            handle: None,
+            rotated: None,
+            metadata: None,
             error: None,
         },
-        Err(error) => Response {
-            ok: false,
+        Err(error) => Response::denied(error.to_string()),
+    }
+}
+
+fn store_credential(store: &Store<FileBackend>, request: Request) -> Response {
+    let Request::Store {
+        reference,
+        purpose,
+        secret_b64,
+        label,
+    } = request
+    else {
+        return Response::denied("store handler received a non-store request");
+    };
+    let result = (|| -> Result<(String, bool, SecretMeta)> {
+        let reference = GeodeRef::parse(&reference)?;
+        let purpose = Purpose::parse(purpose)?;
+        let bytes = STANDARD
+            .decode(secret_b64)
+            .map_err(|_| anyhow::anyhow!("secret_b64 is not valid base64"))?;
+        let secret =
+            String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("secret is not valid UTF-8"))?;
+        ensure!(!secret.is_empty(), "refusing to store an empty secret");
+        ensure!(secret.len() <= 4096, "secret exceeds the protocol bound");
+        ensure!(
+            !secret.chars().any(|c| c.is_control()),
+            "secret must not contain control characters"
+        );
+        if let Some(label) = label.as_deref() {
+            ensure!(!label.is_empty(), "label must not be empty");
+        }
+        let rotated = store.describe(&reference)?.is_some();
+        let mut credential =
+            NewCredential::api_key(SecretBytes::from(secret)).with_purpose(purpose);
+        if let Some(label) = label {
+            credential = credential.with_label(label);
+        }
+        let metadata = store.insert(&reference, credential)?;
+        Ok((reference.as_reference(), rotated, metadata))
+    })();
+    match result {
+        Ok((handle, rotated, metadata)) => Response {
+            ok: true,
             secret_b64: None,
             expires_at: None,
-            error: Some(error.to_string()),
+            handle: Some(handle),
+            rotated: Some(rotated),
+            metadata: Some(metadata),
+            error: None,
         },
+        Err(error) => Response::denied(error.to_string()),
     }
 }
 

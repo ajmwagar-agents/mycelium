@@ -8,13 +8,16 @@ adapters in other processes (Unibus mail/chat bridges, drivers) can resolve a
 
 - Socket mode `0600`; every accepted connection is checked for the **same UID**
   as the daemon (`getpeereid` on macOS, `SO_PEERCRED` on Linux).
-- Read-only over the socket: `lease` only. Storing/rotating is an operator
-  action (`--put`, or a future CLI), never a client verb.
+- Two explicit socket operations: `lease` and owner-operator `store`. There is
+  no delete/revoke verb yet; storing/rotating requires a named purpose and is
+  audited by the store. `--put` remains the offline operator path.
 - One JSON request per connection:
 
 ```json
 {"op":"lease","reference":"geode://mail/work/imap","purpose":"mail.connect","ttl_ms":5000}
 {"ok":true,"secret_b64":"...","expires_at":null}
+{"op":"store","reference":"geode://fungos/command-code-goat/key","purpose":"commandcode.goat","secret_b64":"...","label":"Command Code GOAT"}
+{"ok":true,"handle":"geode://fungos/command-code-goat/key","rotated":false,"metadata":{...}}
 {"ok":false,"error":"purpose `mail.submit` is not allowed for geode://mail/work/imap"}
 ```
 
@@ -47,7 +50,10 @@ geoded --socket ~/.geode/geode.sock --store ~/.geode/store.db \
 - Same-UID isolation only. Another process as the same user can connect.
 - One writer process. The backend serializes in-process; do not run two daemons
   against the same store.
-- Read-only over the socket. Rotation/revocation is an operator command today.
+- No delete/revoke over the socket yet; that remains an operator command.
+- The hosted-fields `geode-save` service calls the owner-only `store` verb with
+  a short-lived capability token minted after FPL SSO. It never logs request
+  bodies or secrets and returns only a handle plus metadata to the host page.
 
 ## Next
 
