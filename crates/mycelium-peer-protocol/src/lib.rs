@@ -213,6 +213,7 @@ pub enum PeerEvent {
     Hardware(HardwareSnapshot),
     SecurityPosture(SecurityPosture),
     SecurityEvents(SecurityEventBatch),
+    SshHealth(SshHealth),
     /// A future event kind this binary does not understand. Receivers discard
     /// it without rejecting the other independently signed observations.
     Unknown,
@@ -238,6 +239,7 @@ enum KnownPeerEvent {
     Hardware(HardwareSnapshot),
     SecurityPosture(SecurityPosture),
     SecurityEvents(SecurityEventBatch),
+    SshHealth(SshHealth),
 }
 
 impl<'de> Deserialize<'de> for PeerEvent {
@@ -266,6 +268,7 @@ impl<'de> Deserialize<'de> for PeerEvent {
                     | "hardware"
                     | "security_posture"
                     | "security_events"
+                    | "ssh_health"
             )
         );
         if !known {
@@ -291,6 +294,7 @@ impl<'de> Deserialize<'de> for PeerEvent {
             KnownPeerEvent::Hardware(value) => Self::Hardware(value),
             KnownPeerEvent::SecurityPosture(value) => Self::SecurityPosture(value),
             KnownPeerEvent::SecurityEvents(value) => Self::SecurityEvents(value),
+            KnownPeerEvent::SshHealth(value) => Self::SshHealth(value),
         })
     }
 }
@@ -520,6 +524,49 @@ pub struct SecurityEventBatch {
     pub site: String,
     pub observed_at: u64,
     pub events: Vec<SecurityEvent>,
+}
+
+/// A gossiped SSH access healthcheck. It is derived locally from installed
+/// credentials and locally verified signed access/authority records; it never
+/// asserts an access grant by itself. Peers merge it as a signed observation,
+/// so the fleet can see an expired or unrenewed certificate before an operator
+/// discovers it by failing to log in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHealth {
+    pub schema_version: u16,
+    pub node_id: String,
+    pub hostname: String,
+    pub site: String,
+    pub observed_at: u64,
+    /// sshd is accepting connections on the local host.
+    pub listening: bool,
+    pub established_sessions: u32,
+    /// `valid`, `due`, `expired`, `missing`, or `error`.
+    pub certificate_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_not_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_not_after: Option<u64>,
+    #[serde(default)]
+    pub certificate_principals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_error: Option<String>,
+    /// Active signed access grants and trusted authority records observed via
+    /// the fleet feed. These are counts, not an authorization assertion.
+    pub access_grants: u32,
+    pub access_authorities: u32,
+    /// `ok`, `stale`, `unavailable`, or `unknown` for local host enforcement.
+    pub access_enforcement: String,
+    /// Free space on the filesystem that holds the daemon home. A full disk is
+    /// a first-class failure because it silently breaks renewal and updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_available_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_state: String,
+    /// One-line operator verdict: `ok`, `warn`, or `fail`.
+    pub verdict: String,
 }
 
 /// A narrowly scoped transport credential bound to a stable Mycelium peer.
@@ -1008,6 +1055,21 @@ pub enum AuthorityCapability {
         #[serde(default)]
         targets: BTreeSet<String>,
     },
+    /// Authorize an Ed25519 key as an OpenSSH user-certificate authority.
+    ///
+    /// The subject key signs user certificates; hosts trust it only while this
+    /// delegation is active and unrevoked. Constraints narrow what a delegate
+    /// may certify. Unlike package constraints, an empty set here does *not*
+    /// mean "all": the resolver requires at least one non-empty constraint so a
+    /// misconfigured delegation cannot silently become a fleet-wide CA.
+    SshUserCa {
+        /// Roles the delegate's certificates may carry.
+        #[serde(default)]
+        roles: BTreeSet<String>,
+        /// Unix users the delegate may certify.
+        #[serde(default)]
+        unix_users: BTreeSet<String>,
+    },
 }
 
 impl AuthorityCapability {
@@ -1033,6 +1095,27 @@ impl AuthorityCapability {
             }
             _ => false,
         }
+    }
+
+    /// Whether this capability may certify the given role/user pair. At least
+    /// one constraint must be present; an unconstrained SSH CA delegation is
+    /// rejected rather than treated as a wildcard.
+    pub fn permits_ssh_user_ca(&self, role: Option<&str>, unix_user: Option<&str>) -> bool {
+        let Self::SshUserCa { roles, unix_users } = self else {
+            return false;
+        };
+        if roles.is_empty() && unix_users.is_empty() {
+            return false;
+        }
+        let role_ok = match role {
+            Some(role) => roles.is_empty() || roles.contains(role),
+            None => roles.is_empty(),
+        };
+        let user_ok = match unix_user {
+            Some(user) => unix_users.is_empty() || unix_users.contains(user),
+            None => unix_users.is_empty(),
+        };
+        role_ok && user_ok
     }
 }
 
@@ -1546,6 +1629,47 @@ mod tests {
     }
 
     #[test]
+    fn ssh_health_round_trips_and_is_signature_covered() {
+        let key = SigningKey::from_bytes(&[24; 32]);
+        let node_id = encode_hex(key.verifying_key().as_bytes());
+        let mut envelope = SignedEnvelope::sign(
+            &key,
+            1,
+            1,
+            PeerEvent::SshHealth(SshHealth {
+                schema_version: 1,
+                node_id,
+                hostname: "gateway".into(),
+                site: "home".into(),
+                observed_at: 1,
+                listening: true,
+                established_sessions: 0,
+                certificate_state: "valid".into(),
+                certificate_not_before: None,
+                certificate_not_after: Some(2),
+                certificate_principals: vec!["mycelium-role-network-admin".into()],
+                renewal_after: Some(1),
+                renewal_error: None,
+                access_grants: 1,
+                access_authorities: 1,
+                access_enforcement: "ok".into(),
+                disk_available_bytes: Some(10 * 1024 * 1024 * 1024),
+                disk_state: "ok".into(),
+                verdict: "ok".into(),
+            }),
+        )
+        .unwrap();
+        envelope.verify().unwrap();
+        let encoded = serde_json::to_string(&envelope).unwrap();
+        let decoded: SignedEnvelope = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded.event, PeerEvent::SshHealth(_)));
+        if let PeerEvent::SshHealth(ssh) = &mut envelope.event {
+            ssh.verdict = "fail".into();
+        }
+        assert!(envelope.verify().is_err());
+    }
+
+    #[test]
     fn security_posture_is_covered_by_node_identity_signature() {
         let key = SigningKey::from_bytes(&[23; 32]);
         let node_id = encode_hex(key.verifying_key().as_bytes());
@@ -1780,6 +1904,30 @@ mod tests {
     }
 
     #[test]
+
+    fn ssh_user_ca_capability_round_trips_and_scopes_principals() {
+        let capability = AuthorityCapability::SshUserCa {
+            roles: BTreeSet::from(["network-admin".into()]),
+            unix_users: BTreeSet::from(["ajmwagar".into()]),
+        };
+        let encoded = serde_json::to_string(&capability).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AuthorityCapability>(&encoded).unwrap(),
+            capability
+        );
+        assert!(encoded.contains("\"ssh_user_ca\""));
+        assert!(capability.permits_ssh_user_ca(Some("network-admin"), Some("ajmwagar")));
+        assert!(!capability.permits_ssh_user_ca(Some("other-role"), Some("ajmwagar")));
+        assert!(!capability.permits_ssh_user_ca(Some("network-admin"), Some("other")));
+        // Unconstrained is refused, not a wildcard.
+        let open = AuthorityCapability::SshUserCa {
+            roles: BTreeSet::new(),
+            unix_users: BTreeSet::new(),
+        };
+        assert!(!open.permits_ssh_user_ca(Some("network-admin"), Some("ajmwagar")));
+    }
+
+    #[test]
     fn authority_signature_covers_capability_constraints() {
         let key = SigningKey::from_bytes(&[17; 32]);
         let mut record = AuthorityRecord::sign(
@@ -1818,9 +1966,20 @@ mod tests {
             "../../../docs/examples/authority-revocation.json"
         ))
         .unwrap();
+        let ssh_ca: AuthorityStatement = serde_json::from_str(include_str!(
+            "../../../docs/examples/authority-ssh-user-ca-delegation.json"
+        ))
+        .unwrap();
         assert!(matches!(access, AuthorityStatement::Delegate { .. }));
         assert!(matches!(package, AuthorityStatement::Delegate { .. }));
         assert!(matches!(revocation, AuthorityStatement::Revoke { .. }));
+        let AuthorityStatement::Delegate { capabilities, .. } = &ssh_ca else {
+            panic!("ssh CA example is not a delegation")
+        };
+        assert!(matches!(
+            capabilities.as_slice(),
+            [AuthorityCapability::SshUserCa { .. }]
+        ));
     }
 
     #[test]

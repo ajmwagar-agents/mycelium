@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mycelium_peer_protocol::{AccessStatement, SshRenewalRequest, SshRenewalResponse};
+use crate::authority::AuthorizedSshCa;
+use mycelium_peer_protocol::{encode_hex, AccessStatement, SshRenewalRequest, SshRenewalResponse};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug)]
 struct RenewalBinding {
     principal: String,
+    unix_users: Vec<String>,
     roles: Vec<String>,
     credential_ttl: u64,
 }
@@ -21,17 +23,20 @@ pub fn issue(
     request: &SshRenewalRequest,
     now: u64,
     access: &crate::peer::AccessStateView,
+    authorized_cas: &[AuthorizedSshCa],
 ) -> Option<SshRenewalResponse> {
     let ca = crate::home_dir().join("ssh/user_ca");
     if !ca.is_file() {
         return None;
     }
     Some(
-        issue_inner(request, now, &ca, access).unwrap_or_else(|error| SshRenewalResponse {
-            request_id: request.request_id.clone(),
-            certificate: None,
-            expires_at: None,
-            error: Some(error),
+        issue_inner(request, now, &ca, access, authorized_cas).unwrap_or_else(|error| {
+            SshRenewalResponse {
+                request_id: request.request_id.clone(),
+                certificate: None,
+                expires_at: None,
+                error: Some(error),
+            }
         }),
     )
 }
@@ -41,6 +46,7 @@ fn issue_inner(
     now: u64,
     ca: &Path,
     access: &crate::peer::AccessStateView,
+    authorized_cas: &[AuthorizedSshCa],
 ) -> Result<SshRenewalResponse, String> {
     request
         .verify()
@@ -55,7 +61,15 @@ fn issue_inner(
         return Err("renewal request contains an invalid SSH public key".into());
     }
     let (binding, serial) = grant_authorization(request, access, now)?;
-    let certificate = sign_certificate(request, &binding, serial, now, ca)?;
+    let delegation_id = if delegated_mode() {
+        let ca_hex = ssh_public_key_hex(&ca.with_extension("pub"))?;
+        let ca = delegated_ca(authorized_cas, &ca_hex, &binding)?;
+        Some(ca.delegation_id.clone())
+    } else {
+        None
+    };
+    let certificate =
+        sign_certificate(request, &binding, serial, now, ca, delegation_id.as_deref())?;
     let expires_at = ssh_key::Certificate::from_openssh(&certificate)
         .map_err(|e| e.to_string())?
         .valid_before();
@@ -152,6 +166,7 @@ fn grant_authorization(
             *serial,
             RenewalBinding {
                 principal: principal.clone(),
+                unix_users: unix_users.clone(),
                 roles: roles.clone(),
                 credential_ttl: ttl.min(not_after.saturating_sub(now)),
             },
@@ -167,13 +182,96 @@ fn grant_authorization(
         .ok_or_else(|| "no active signed grant authorizes this peer and SSH key to renew".into())
 }
 
+/// Delegated mode requires the signing CA to be a live `ssh_user_ca` delegate
+/// and the requested principals to stay inside its constraints. Default legacy
+/// mode preserves existing behavior until the CA is migrated.
+fn delegated_mode() -> bool {
+    std::env::var("MYCELIUM_SSH_CA_MODE")
+        .map(|value| value.eq_ignore_ascii_case("delegated"))
+        .unwrap_or(false)
+}
+
+fn renewal_identity(delegation_id: Option<&str>, node_id: &str) -> String {
+    match delegation_id {
+        Some(id) => format!("mycelium:renew:{id}:{node_id}"),
+        None => format!("mycelium:renew:{node_id}"),
+    }
+}
+
+fn delegated_ca<'a>(
+    authorized_cas: &'a [AuthorizedSshCa],
+    ca_public_hex: &str,
+    binding: &RenewalBinding,
+) -> Result<&'a AuthorizedSshCa, String> {
+    let ca = authorized_cas
+        .iter()
+        .find(|ca| ca.subject.eq_ignore_ascii_case(ca_public_hex))
+        .ok_or("signing CA is not an active delegated ssh_user_ca")?;
+    if !ca.roles.is_empty() && !binding.roles.iter().all(|role| ca.roles.contains(role)) {
+        return Err("requested roles exceed the CA delegation".into());
+    }
+    if !ca.unix_users.is_empty()
+        && !binding
+            .unix_users
+            .iter()
+            .all(|user| ca.unix_users.contains(user))
+    {
+        return Err("requested Unix users exceed the CA delegation".into());
+    }
+    Ok(ca)
+}
+
+/// Hex Ed25519 public key from an OpenSSH `ssh-ed25519` public-key file.
+fn ssh_public_key_hex(path: &Path) -> Result<String, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("read CA public key {}: {error}", path.display()))?;
+    let mut fields = text.split_whitespace();
+    if fields.next() != Some("ssh-ed25519") {
+        return Err("CA public key is not an ssh-ed25519 key".into());
+    }
+    let encoded = fields.next().ok_or("CA public key has no key material")?;
+    use base64::Engine as _;
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("decode CA public key: {error}"))?;
+    let algorithm_len = u32::from_be_bytes(
+        blob.get(0..4)
+            .ok_or("truncated CA key")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let algorithm_end = 4 + algorithm_len;
+    if blob.get(4..algorithm_end) != Some(b"ssh-ed25519") {
+        return Err("CA public key algorithm mismatch".into());
+    }
+    let key_len = u32::from_be_bytes(
+        blob.get(algorithm_end..algorithm_end + 4)
+            .ok_or("truncated CA key length")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let key_start = algorithm_end + 4;
+    let key = blob
+        .get(key_start..key_start + key_len)
+        .ok_or("truncated CA key material")?;
+    if key.len() != 32 {
+        return Err("CA key is not a 32-byte Ed25519 public key".into());
+    }
+    Ok(encode_hex(key))
+}
+
 fn sign_certificate(
     request: &SshRenewalRequest,
     binding: &RenewalBinding,
     serial: u64,
     now: u64,
     ca: &Path,
+    delegation_id: Option<&str>,
 ) -> Result<String, String> {
+    let root = crate::home_dir().join("ssh/renewal-staging");
+    fs::create_dir_all(&root).map_err(|error| format!("create renewal staging: {error}"))?;
+    crate::disk::ensure_headroom(&root, request.public_key.len() as u64 + 4096)
+        .map_err(|error| format!("cannot issue SSH certificate: {error}"))?;
     let ca = ssh_key::PrivateKey::from_openssh(fs::read(ca).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let nonce = mycelium_peer_protocol::decode_hex(&request.signature)?;
@@ -189,7 +287,7 @@ fn sign_certificate(
         .cert_type(ssh_key::certificate::CertType::User)
         .map_err(|e| e.to_string())?;
     builder
-        .key_id(format!("mycelium:renew:{}", request.node_id))
+        .key_id(renewal_identity(delegation_id, &request.node_id))
         .map_err(|e| e.to_string())?;
     for role in &binding.roles {
         builder
@@ -299,8 +397,21 @@ pub fn install(response: &SshRenewalResponse, now: u64) -> Result<(), String> {
     }
     let directory = crate::home_dir().join("ssh");
     fs::create_dir_all(&directory).map_err(|error| format!("create SSH state: {error}"))?;
+    // A full volume previously surfaced as an opaque ENOSPC during install.
+    // Refuse early with an actionable message and let the health record carry
+    // the same disk state.
+    crate::disk::ensure_headroom(&directory, certificate.len() as u64)
+        .map_err(|error| format!("cannot renew SSH certificate: {error}"))?;
     let installed = directory.join("user-cert.pub");
-    let staged = directory.join("user-cert.renewal-staging.pub");
+    // A unique staging path prevents two concurrent renewals (for example two
+    // connected issuers answering the same request) from racing on the same
+    // file and turning a successful install into a spurious ENOENT rename.
+    static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = directory.join(format!(
+        "user-cert.renewal-staging-{}-{sequence}.pub",
+        std::process::id()
+    ));
     fs::write(&staged, certificate)
         .map_err(|error| format!("stage renewed certificate: {error}"))?;
     let validation = validate_replacement(&installed, &staged, now, expires_at);
@@ -308,8 +419,16 @@ pub fn install(response: &SshRenewalResponse, now: u64) -> Result<(), String> {
         let _ = fs::remove_file(&staged);
         return Err(error);
     }
-    fs::rename(&staged, &installed)
-        .map_err(|error| format!("install renewed certificate: {error}"))?;
+    if let Err(error) = fs::rename(&staged, &installed) {
+        let _ = fs::remove_file(&staged);
+        // Another writer may have installed an equivalent certificate first.
+        let already_installed = fs::read(&installed)
+            .ok()
+            .is_some_and(|bytes| bytes == certificate.as_bytes());
+        if !already_installed {
+            return Err(format!("install renewed certificate: {error}"));
+        }
+    }
     let lifetime = expires_at.saturating_sub(now);
     let state = RenewalState {
         expires_at,
@@ -327,15 +446,35 @@ fn validate_replacement(
     now: u64,
     expires_at: u64,
 ) -> Result<(), String> {
+    let new =
+        ssh_key::Certificate::from_openssh(&fs::read_to_string(staged).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if !installed.is_file() {
+        // First install has no prior certificate to pin. Validate the
+        // certificate signature/time and shape anyway, then let the caller's
+        // grant/authority checks remain the source of trust.
+        new.verify_signature()
+            .map_err(|e| format!("invalid new SSH certificate signature: {e}"))?;
+        new.validate_at(
+            now,
+            [&new.signature_key().fingerprint(ssh_key::HashAlg::Sha256)],
+        )
+        .map_err(|e| format!("invalid new SSH certificate validity: {e}"))?;
+        if new.cert_type() != ssh_key::certificate::CertType::User
+            || new.valid_before() != expires_at
+            || !new.critical_options().is_empty()
+            || new.valid_principals().is_empty()
+        {
+            return Err("new SSH certificate has unsupported type/options, empty principals or inconsistent expiry".into());
+        }
+        return Ok(());
+    }
     let old = ssh_key::Certificate::from_openssh(
         &fs::read_to_string(installed).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     old.verify_signature()
         .map_err(|e| format!("invalid existing CA pin: {e}"))?;
-    let new =
-        ssh_key::Certificate::from_openssh(&fs::read_to_string(staged).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
     new.validate_at(
         now,
         [&old.signature_key().fingerprint(ssh_key::HashAlg::Sha256)],
@@ -522,7 +661,7 @@ mod tests {
             ca.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
         )
         .unwrap();
-        let response = issue_inner(&request, 100, &ca_path, &state).unwrap();
+        let response = issue_inner(&request, 100, &ca_path, &state, &[]).unwrap();
         let certificate =
             ssh_key::Certificate::from_openssh(response.certificate.as_ref().unwrap()).unwrap();
         certificate
@@ -539,12 +678,13 @@ mod tests {
         let (binding, serial) = grant_authorization(&request, &state, 50).unwrap();
         let short = RenewalBinding {
             principal: binding.principal,
+            unix_users: binding.unix_users,
             roles: binding.roles,
             credential_ttl: 1,
         };
         fs::write(
             &old_path,
-            sign_certificate(&request, &short, serial, 50, &ca_path).unwrap(),
+            sign_certificate(&request, &short, serial, 50, &ca_path, None).unwrap(),
         )
         .unwrap();
         fs::write(&new_path, response.certificate.unwrap()).unwrap();
@@ -565,7 +705,7 @@ mod tests {
         .unwrap();
         fs::write(
             &new_path,
-            issue_inner(&request, 100, &ca_path, &state)
+            issue_inner(&request, 100, &ca_path, &state, &[])
                 .unwrap()
                 .certificate
                 .unwrap(),
@@ -573,5 +713,72 @@ mod tests {
         .unwrap();
         assert!(validate_replacement(&old_path, &new_path, 100, 200).is_err());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn delegate(subject: String, roles: &[&str], users: &[&str]) -> AuthorizedSshCa {
+        AuthorizedSshCa {
+            subject,
+            delegation_id: "ssh-ca-1".into(),
+            roles: roles.iter().map(|value| (*value).into()).collect(),
+            unix_users: users.iter().map(|value| (*value).into()).collect(),
+            not_before: 0,
+            not_after: 100,
+        }
+    }
+
+    fn delegated_binding() -> RenewalBinding {
+        RenewalBinding {
+            principal: "james".into(),
+            unix_users: vec!["mames".into()],
+            roles: vec!["home-operator".into()],
+            credential_ttl: 60,
+        }
+    }
+
+    #[test]
+    fn delegated_ca_enforces_constraints_and_binds_identity() {
+        let subject = "aa".repeat(32);
+        let ca = delegate(subject.clone(), &["home-operator"], &["mames"]);
+        assert!(delegated_ca(&[ca.clone()], &subject, &delegated_binding()).is_ok());
+
+        let mut wrong_role = delegated_binding();
+        wrong_role.roles = vec!["operator".into()];
+        assert!(delegated_ca(&[ca.clone()], &subject, &wrong_role).is_err());
+
+        let mut wrong_user = delegated_binding();
+        wrong_user.unix_users = vec!["root".into()];
+        let restricted = delegate(subject.clone(), &[], &["mames"]);
+        assert!(delegated_ca(&[restricted], &subject, &wrong_user).is_err());
+
+        assert!(delegated_ca(&[ca], &"bb".repeat(32), &delegated_binding()).is_err());
+        assert_eq!(
+            renewal_identity(Some("ssh-ca-1"), "node"),
+            "mycelium:renew:ssh-ca-1:node"
+        );
+        assert_eq!(renewal_identity(None, "node"), "mycelium:renew:node");
+    }
+
+    #[test]
+    fn ca_public_key_hex_round_trips_an_ed25519_key() {
+        let key = [7u8; 32];
+        const ALGORITHM: &[u8] = b"ssh-ed25519";
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&(ALGORITHM.len() as u32).to_be_bytes());
+        blob.extend_from_slice(ALGORITHM);
+        blob.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        blob.extend_from_slice(&key);
+        use base64::Engine as _;
+        let line = format!(
+            "ssh-ed25519 {} test\n",
+            base64::engine::general_purpose::STANDARD.encode(&blob)
+        );
+        let path = std::env::temp_dir().join(format!(
+            "mycelium-ca-pub-{}-{}.pub",
+            std::process::id(),
+            crate::peer::now()
+        ));
+        fs::write(&path, line).unwrap();
+        assert_eq!(ssh_public_key_hex(&path).unwrap(), encode_hex(&key));
+        let _ = fs::remove_file(path);
     }
 }

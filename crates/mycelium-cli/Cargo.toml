@@ -37,6 +37,7 @@ rand_core.workspace = true
 sha2.workspace = true
 rcgen = { version = "0.13", features = ["x509-parser"] }
 argon2 = "0.5"
+base64 = "0.22"
 bip39 = "3"
 hex = "0.4"
 ring = "0.17"

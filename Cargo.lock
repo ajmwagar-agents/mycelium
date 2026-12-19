@@ -3159,6 +3159,7 @@ version = "0.1.4"
 dependencies = [
  "argon2 0.5.3",
  "axum",
+ "base64 0.22.1",
  "bip39",
  "ed25519-dalek 2.2.0",
  "fpl-resource-observation",
@@ -3470,6 +3471,7 @@ name = "myceliumd"
 version = "0.1.4"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "fpl-resource-observation",
  "iroh",
