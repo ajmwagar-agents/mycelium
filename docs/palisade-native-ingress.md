@@ -21,9 +21,14 @@ the host's `.myc` ingress without Docker or a separate Loam sidecar.
   - Linux systemd: `mycelium-palisade.service`
   - Linux OpenRC/Alpine: `/etc/init.d/mycelium-palisade`
   - macOS: `dev.fpl.mycelium-palisade` LaunchAgent
-- The installer's `--palisade` option (or accepting the native ingress prompt)
-  routes `--frontdoor` through this path. `--no-palisade` keeps the existing
-  `mycelium-frontdoor` lifecycle and `install.sh` still builds both binaries.
+- Palisade is the installer's default native ingress backend. The `--palisade`
+  flag is still accepted explicitly; `--no-palisade` keeps the old
+  `mycelium-frontdoor` lifecycle as the rollback path, and `install.sh` still
+  builds both binaries.
+- Installing Palisade stops and disables an existing `mycelium-frontdoor` unit,
+  OpenRC service or LaunchAgent (`dev.fpl.mycelium-frontdoor`) before binding
+  the loopback port. The old unit/script/plist is retained in a disabled or
+  retired state for rollback.
 
 ## Service leases and names
 
@@ -86,9 +91,8 @@ mutation/raw-config endpoints stay disabled in the generated config.
 `mycelium palisade uninstall --write` stops and removes the native service but
 keeps `$MYCELIUM_HOME/palisade/config.toml` and the shared CA/certificate under
 `$MYCELIUM_HOME/frontdoor`. Re-run `mycelium frontdoor install --write` (or
-the installer without `--palisade`) to restore the old frontdoor service; both
-bind the same loopback ingress target, so do not run them on the same port at
-once.
+`./install.sh --no-palisade`) to restore the old frontdoor service; both bind
+the same loopback ingress target, so do not run them on the same port at once.
 
 ## Still separate
 

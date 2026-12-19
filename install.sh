@@ -160,13 +160,15 @@ Components:
   --geode / --no-geode   optional geode credential broker (default no)
   --dns / --no-dns       local *.myc resolver and its system wiring (default yes)
   --frontdoor / --no-frontdoor
-                         loopback HTTPS frontdoor plus its ingress services
-                         (default yes; runs on its own service so a node profile
-                         keeps the ingress without the operator surface)
+                         loopback HTTPS ingress plus its socket services (default
+                         yes; Palisade is the default backend, frontdoor remains
+                         available with --no-palisade for rollback)
   --palisade / --no-palisade
-                         install Palisade as the native ingress service instead
-                         of mycelium-frontdoor; uses the same certificate and
-                         ingress sockets, deriving routes from service leases
+                         install Palisade as the default native ingress service
+                         instead of mycelium-frontdoor (default yes); uses the
+                         same certificate and ingress sockets and derives routes
+                         from service leases. --no-palisade keeps the old
+                         mycelium-frontdoor fallback
 
 Profiles:
   --profile NAME         preset components: full (default), canvas, node, flash,
@@ -2282,7 +2284,7 @@ main() {
     choose FRONTDOOR yes "Install the loopback frontdoor and its ingress services?"
     if [ "$FRONTDOOR" = yes ]; then
         if [ "$PALISADE" = ask ]; then
-            if ask_yes "Use native Palisade instead of mycelium-frontdoor for .myc ingress?" no; then
+            if ask_yes "Use native Palisade instead of mycelium-frontdoor for .myc ingress?" yes; then
                 PALISADE=yes
             else
                 PALISADE=no

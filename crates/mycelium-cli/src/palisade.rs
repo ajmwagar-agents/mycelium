@@ -372,6 +372,91 @@ fn run_privileged(program: &str, args: &[String]) -> Result<(), String> {
     ))
 }
 
+/// Stop and disable the old `mycelium-frontdoor` lifecycle before Palisade
+/// binds the same loopback port. The unit/plist/script is retained as the
+/// rollback path, but it must not auto-start alongside Palisade.
+fn retire_frontdoor(platform: &Platform, dry_run: bool) -> Result<Vec<String>, String> {
+    let mut actions = Vec::new();
+    match platform {
+        Platform::Systemd => {
+            for unit in ["mycelium-frontdoor.service", "mycelium-gateway.service"] {
+                let path = Path::new("/etc/systemd/system").join(unit);
+                if !path.is_file() {
+                    continue;
+                }
+                if dry_run {
+                    actions.push(format!("would stop and disable {}", path.display()));
+                    continue;
+                }
+                // A unit that is already stopped/disabled is still retired
+                // idempotently; only a real failure to change state is fatal.
+                let _ = run_privileged(
+                    "systemctl",
+                    &["disable".into(), "--now".into(), unit.into()],
+                );
+                let active = Command::new("systemctl")
+                    .args(["is-active", "--quiet", unit])
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+                if active {
+                    return Err(format!("could not stop retired {unit}"));
+                }
+                actions.push(format!(
+                    "retired {unit} (stopped and disabled; unit kept for rollback)"
+                ));
+            }
+        }
+        Platform::OpenRc => {
+            for script in ["mycelium-frontdoor", "mycelium-gateway"] {
+                let path = Path::new("/etc/init.d").join(script);
+                if !path.is_file() {
+                    continue;
+                }
+                if dry_run {
+                    actions.push(format!(
+                        "would remove {} from the boot runlevel and stop it",
+                        path.display()
+                    ));
+                    continue;
+                }
+                let _ = run_privileged("rc-update", &["del".into(), script.into()]);
+                let _ = run_privileged("rc-service", &[script.into(), "stop".into()]);
+                actions.push(format!(
+                    "retired {script} (removed from runlevel and stopped; script kept for rollback)"
+                ));
+            }
+        }
+        Platform::Macos => {
+            let plist = user_home()?.join("Library/LaunchAgents/dev.fpl.mycelium-frontdoor.plist");
+            if !plist.is_file() {
+                return Ok(actions);
+            }
+            if dry_run {
+                actions.push(format!("would unload and disable {}", plist.display()));
+                return Ok(actions);
+            }
+            let domain = format!("gui/{}", current_uid()?);
+            let _ = Command::new("launchctl")
+                .args(["bootout", &format!("{domain}/dev.fpl.mycelium-frontdoor")])
+                .output();
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let retired = plist.with_extension(format!("plist.retired-{stamp}"));
+            fs::rename(&plist, &retired)
+                .map_err(|error| format!("retire {}: {error}", plist.display()))?;
+            actions.push(format!(
+                "retired {} (unloaded and moved to {})",
+                plist.display(),
+                retired.display()
+            ));
+        }
+    }
+    Ok(actions)
+}
+
 fn install_system_file(path: &Path, bytes: &[u8], mode: &str) -> Result<(), String> {
     let staged = path.with_extension(format!("staged-{}", std::process::id()));
     if let Some(parent) = path.parent() {
@@ -558,6 +643,7 @@ async fn install(args: &[String]) -> Result<Vec<String>, String> {
             options.ingress_binary.as_deref(),
             false,
         )?);
+        actions.extend(retire_frontdoor(&platform, true)?);
         actions.push(format!(
             "would {} {}",
             if paths.config.is_file() {
@@ -604,6 +690,7 @@ async fn install(args: &[String]) -> Result<Vec<String>, String> {
         paths.binary.display(),
         source.display()
     ));
+    actions.extend(retire_frontdoor(&platform, false)?);
     actions.extend(crate::frontdoor::install_palisade_ingress(
         &options.home,
         paths.listen,
