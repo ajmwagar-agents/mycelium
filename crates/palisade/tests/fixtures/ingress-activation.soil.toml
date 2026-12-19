@@ -1,0 +1,23 @@
+# Declarative ingress manifest fixture (mycelium.ingress.v1)
+#
+# Bounded, isolated activation fixture for the existing Palisade route
+# receiver. It carries *intent* only: no commands, no secrets, no Fab source.
+# The native source id is `native`; activation uses the existing generation,
+# digest, readiness and drain mechanisms.
+
+schema = "mycelium.ingress.v1"
+
+[activation]
+generation = 1
+drain = "in-flight"
+fail_closed = true
+
+[[routes]]
+source = "native"
+source_name = "native"
+route_host = "fixture-node"
+domain = "fixture.myc"
+path = "/"
+addr = "127.0.0.1:18080"
+readiness_path = "/healthz"
+readiness_expect = 204

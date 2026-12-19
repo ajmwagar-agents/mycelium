@@ -1,0 +1,24 @@
+schema = 1
+
+# Pure declarative ingress activation compile. No grants that reach the host:
+# the image renders intent, it does not execute or read secrets.
+[spore]
+id = "dev.ajmwagar.ingress-activation-fixture"
+name = "ingress-activation-fixture"
+version = "0.1.0"
+license = "MIT"
+summary = "pure declarative ingress activation compile"
+
+[engine]
+soil = ">=0.1"
+target = "wasm32-wasip2"
+
+[launch]
+default = "image"
+
+[[surfaces]]
+name = "image"
+kind = "web"
+
+[denied]
+host = ["process", "secrets", "environment"]

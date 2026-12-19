@@ -1,0 +1,98 @@
+# Native Palisade ingress
+
+Status: **first native Mycelium integration cut.** Palisade is built and
+installed from the Mycelium workspace and can replace `mycelium-frontdoor` as
+the host's `.myc` ingress without Docker or a separate Loam sidecar.
+
+## Shape
+
+```text
+:443 socket -> mycelium-ingress https -> palisade 127.0.0.1:8443
+                                                  |
+                         fresh Mycelium service catalog + declared servers
+                                                  |
+                    local / overlay / Mycelium native iroh service proxy
+```
+
+- Palisade is a native binary in the Mycelium workspace (`crates/palisade`).
+- `mycelium palisade install --write` installs it under `$MYCELIUM_HOME/bin`,
+  writes `$MYCELIUM_HOME/palisade/config.toml`, reuses the local frontdoor
+  CA/leaf certificate, and installs a native service:
+  - Linux systemd: `mycelium-palisade.service`
+  - Linux OpenRC/Alpine: `/etc/init.d/mycelium-palisade`
+  - macOS: `dev.fpl.mycelium-palisade` LaunchAgent
+- The installer's `--palisade` option (or accepting the native ingress prompt)
+  routes `--frontdoor` through this path. `--no-palisade` keeps the existing
+  `mycelium-frontdoor` lifecycle and `install.sh` still builds both binaries.
+
+## Service leases and names
+
+Palisade reads the same authenticated catalog as the resolver and
+`mycelium-frontdoor` (`mycelium node status --json` and
+`mycelium services --json`) every 15 seconds. Discovery uses the shared
+`fpl-resource-observation::ServiceCatalog` and
+`mycelium_dns_policy::service_names::claimed_services` rules, so:
+
+- only fresh application-owned leases claim names;
+- a fresh lease name such as `mcp.myc` derives a route to that service kind;
+- configured `[server.*]` routes still own their names and win over derived
+  routes;
+- stale, malformed, credentialed and remote-loopback endpoint hints are
+  discarded.
+
+Feature flags remain explicit in the generated config:
+
+```toml
+[features]
+mcp_failover = true
+mycelium_service_discovery = true
+mycelium_bin = "/home/user/.mycelium/bin/mycelium"
+mycelium_service_refresh_secs = 15
+# Included when ~/.mycelium/proxy.json marks the service proxy enabled:
+mycelium_service_proxy = "socks5h://127.0.0.1:1080"
+```
+
+## Iroh routing
+
+Two paths are supported without a hand-maintained route table:
+
+1. **Overlay routes:** remote lease endpoints on the `iroh-tun` IPv6 overlay
+   are dialed directly, using their advertised numeric address.
+2. **Native iroh service proxy:** when `mycelium_service_proxy` is set (the
+   installer picks it up from an enabled `myceliumd` `proxy.json`), remote
+   lease endpoints that use a hostname (for example `http://batty.myc:4040`)
+   are dialed through the local loopback SOCKS5 listener with the hostname
+   intact. `myceliumd` resolves it from the mesh view and carries the stream
+   over `mycelium/service/1`; local endpoints and numeric overlay addresses
+   stay direct.
+
+## Commands
+
+```sh
+mycelium palisade install --dry-run
+mycelium palisade install --write --trust-cert
+mycelium palisade status --json
+mycelium palisade uninstall --write
+```
+
+The install keeps generated certificate material and existing config by
+default. `--force-config` backs up and regenerates `config.toml` using the
+current certificate paths and service proxy. Configuration reload is SIGHUP
+or the Palisade admin endpoints; the local admin listener is loopback and
+mutation/raw-config endpoints stay disabled in the generated config.
+
+## Rollback
+
+`mycelium palisade uninstall --write` stops and removes the native service but
+keeps `$MYCELIUM_HOME/palisade/config.toml` and the shared CA/certificate under
+`$MYCELIUM_HOME/frontdoor`. Re-run `mycelium frontdoor install --write` (or
+the installer without `--palisade`) to restore the old frontdoor service; both
+bind the same loopback ingress target, so do not run them on the same port at
+once.
+
+## Still separate
+
+The former frontdoor dashboard and token-metering surface have not been moved
+into Palisade. `mycelium-frontdoor` remains in the workspace as the rollback
+and feature-complete local dashboard option while Palisade takes over the
+native ingress/lease/iroh routing role.

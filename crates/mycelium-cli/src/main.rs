@@ -26,6 +26,7 @@ mod packaged;
 mod pair;
 #[cfg(feature = "iroh-sync")]
 mod pair_iroh;
+mod palisade;
 mod pulse;
 mod release_source;
 mod reservation;
@@ -141,6 +142,9 @@ usage:
   mycelium setup --repair [--site SITE] [--path MYCELIUM-HOME] [--system-service] [--local-frontdoor] [--trust-cert]
   mycelium setup --packaged --claim-file PATH | --packaged --repair
   mycelium frontdoor status [--json]
+  mycelium palisade status [--json]
+  mycelium palisade install [--write|--dry-run] [--trust-cert] [--listen ADDR] [--force-config] [--palisade-bin PATH] [--path MYCELIUM-HOME]
+  mycelium palisade uninstall [--write|--dry-run] [--path MYCELIUM-HOME]
   mycelium frontdoor usage [--json] [--fleet]
   mycelium ca backup --key PATH [--bundle FILE] [--shares DIR] [--threshold N] [--share-count N] [--phrase-out FILE] --write
   mycelium ca restore --bundle FILE --out PATH --phrase-file FILE [--force] --write
@@ -600,6 +604,7 @@ async fn run(cmd: &str, args: &[String]) -> Result<Vec<String>, ClientError> {
         "managed" => managed_command(args),
         "setup" => setup::run(args).await.map_err(access_error),
         "frontdoor" => frontdoor::run(args).await.map_err(access_error),
+        "palisade" => palisade::run(args).await.map_err(access_error),
         "gateway" => {
             eprintln!("warning: `mycelium gateway` is deprecated; use `mycelium frontdoor`");
             frontdoor::run(args).await.map_err(access_error)
