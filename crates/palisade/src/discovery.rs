@@ -278,8 +278,8 @@ fn parse_catalog_raw(local_node: &str, catalog: &Value, now: u64) -> Result<RawC
         let health_path = observation
             .value
             .attributes
-            .get("readyz")
-            .or_else(|| observation.value.attributes.get("healthz"))
+            .get("healthz")
+            .or_else(|| observation.value.attributes.get("readyz"))
             .filter(|path| path.starts_with('/'))
             .cloned();
         let mut seen = BTreeSet::new();
@@ -867,6 +867,7 @@ mod tests {
                         "attributes": {
                             "node_id": "local",
                             "node_name": "local",
+                            "readyz": "/not-ready",
                             "healthz": "/healthz"
                         }
                     }

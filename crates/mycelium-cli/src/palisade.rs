@@ -334,11 +334,14 @@ fn xml(value: &str) -> String {
 fn render_systemd_unit(paths: &Paths) -> Result<String, String> {
     let user = current_user()?;
     let group = current_group()?;
+    // systemd strips quoting from the whole Environment= assignment, but
+    // WorkingDirectory= is a path setting and rejects a quoted path. Keep
+    // the environment assignment quoted as one string and the paths raw.
+    let home_env = systemd_quote(&format!("HOME={}", user_home()?.display()));
+    let mycelium_env = systemd_quote(&format!("MYCELIUM_HOME={}", paths.home.display()));
     Ok(format!(
-        "[Unit]\nDescription=Palisade native Mycelium .myc edge ingress\nAfter=network-online.target mycelium-iroh-tun.service\nWants=network-online.target\n\n[Service]\nType=simple\nUser={user}\nGroup={group}\nEnvironment=HOME={home}\nEnvironment=MYCELIUM_HOME={mycelium_home}\nWorkingDirectory={dir}\nExecStart={binary}\nExecReload=/bin/kill -HUP $MAINPID\nRestart=on-failure\nRestartSec=2\nNoNewPrivileges=true\nPrivateTmp=true\n\n[Install]\nWantedBy=multi-user.target\n",
-        home = systemd_quote(&user_home()?.display().to_string()),
-        mycelium_home = systemd_quote(&paths.home.display().to_string()),
-        dir = systemd_quote(&paths.dir.display().to_string()),
+        "[Unit]\nDescription=Palisade native Mycelium .myc edge ingress\nAfter=network-online.target mycelium-iroh-tun.service\nWants=network-online.target\n\n[Service]\nType=simple\nUser={user}\nGroup={group}\nEnvironment={home_env}\nEnvironment={mycelium_env}\nWorkingDirectory={dir}\nExecStart={binary}\nExecReload=/bin/kill -HUP $MAINPID\nRestart=on-failure\nRestartSec=2\nNoNewPrivileges=true\nPrivateTmp=true\n\n[Install]\nWantedBy=multi-user.target\n",
+        dir = paths.dir.display(),
         binary = systemd_quote(&paths.binary.display().to_string()),
     ))
 }
@@ -518,14 +521,21 @@ fn install_direct(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|error| format!("create {}: {error}", parent.display()))?;
     }
-    fs::write(path, bytes).map_err(|error| format!("write {}: {error}", path.display()))?;
+    // Replace by rename: overwriting a running executable returns ETXTBSY,
+    // while renaming a staged sibling is atomic and leaves an in-flight
+    // process on its old inode.
+    let staged = path.with_extension(format!("staged-{}", std::process::id()));
+    fs::write(&staged, bytes).map_err(|error| format!("write {}: {error}", staged.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .map_err(|error| format!("chmod {}: {error}", path.display()))?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
+            .map_err(|error| format!("chmod {}: {error}", staged.display()))?;
     }
-    Ok(())
+    fs::rename(&staged, path).map_err(|error| {
+        let _ = fs::remove_file(&staged);
+        format!("install {}: {error}", path.display())
+    })
 }
 
 fn backup_existing(path: &Path) -> Result<(), String> {
@@ -986,7 +996,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("palisade-unit-{}", std::process::id()));
         let paths = Paths::discover(&dir);
         let unit = render_systemd_unit(&paths).unwrap();
-        assert!(unit.contains(&format!("WorkingDirectory=\"{}\"", paths.dir.display())));
+        assert!(unit.contains(&format!("WorkingDirectory={}", paths.dir.display())));
+        assert!(unit.contains("Environment=\"HOME="));
         assert!(unit.contains(&format!("ExecStart=\"{}\"", paths.binary.display())));
         assert!(unit.contains("ExecReload=/bin/kill -HUP $MAINPID"));
     }
