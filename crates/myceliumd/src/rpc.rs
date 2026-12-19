@@ -2728,11 +2728,12 @@ impl Daemon {
                         "peer `{selector}` has not published its identity"
                     ))
                 })?;
-                if peer
+                let ssh_listening = peer
                     .health
                     .as_ref()
-                    .is_none_or(|health| !health.ssh_listening)
-                {
+                    .is_some_and(|health| health.ssh_listening)
+                    || peer.ssh.as_ref().is_some_and(|health| health.listening);
+                if !ssh_listening {
                     return Err(MyceliumError::Validation(format!(
                         "peer `{}` is not reporting an SSH listener",
                         hello.hostname
@@ -2747,12 +2748,15 @@ impl Daemon {
                         ))
                     })?;
                 let topology = self.converged_topology().await?;
-                let host = topology
-                    .nodes
-                    .get(&hello.node_id)
-                    .and_then(|node| preferred_ssh_address(node.ips.keys().copied()))
-                    .map(|address| address.to_string())
-                    .unwrap_or_else(|| hello.hostname.clone());
+                let host = ssh_peer_host(
+                    &hello.node_id,
+                    topology
+                        .nodes
+                        .get(&hello.node_id)
+                        .into_iter()
+                        .flat_map(|node| node.ips.keys().copied()),
+                    &hello.hostname,
+                );
                 to_value(serde_json::json!({
                     "device": hello.node_id,
                     "host": host,
@@ -3219,6 +3223,26 @@ fn node_matches(id: &str, node: &mycelium_core::TopoNode, selector: &str) -> boo
             .name
             .as_deref()
             .is_some_and(|name| name.eq_ignore_ascii_case(selector))
+}
+
+/// Choose the SSH destination for a peer. Prefer the node's identity-derived
+/// iroh-tun overlay address when it is present in converged topology; otherwise
+/// fall back to the previous LAN/ULA ordering and finally the hostname.
+fn ssh_peer_host(
+    node_id: &str,
+    addresses: impl IntoIterator<Item = std::net::IpAddr>,
+    hostname: &str,
+) -> String {
+    let addresses = addresses.into_iter().collect::<Vec<_>>();
+    if let Some(overlay) = mycelium_dns_policy::addresses::overlay_address(node_id) {
+        let overlay = std::net::IpAddr::V6(overlay);
+        if addresses.contains(&overlay) {
+            return overlay.to_string();
+        }
+    }
+    preferred_ssh_address(addresses)
+        .map(|address| address.to_string())
+        .unwrap_or_else(|| hostname.to_owned())
 }
 
 fn preferred_ssh_address(
@@ -3998,6 +4022,20 @@ mod tests {
         assert_eq!(plan["host"], "home-pi");
         assert_eq!(plan["username"], "mames");
         assert_eq!(plan["source"], "peer");
+    }
+
+    #[test]
+    fn ssh_peer_host_prefers_identity_overlay_and_falls_back() {
+        let node_id = "1b2471df208a11bd243f50a7b3b259e44daac654ca56d9cacdd6ddc552a920cc";
+        let overlay = mycelium_dns_policy::addresses::overlay_address(node_id).unwrap();
+        let lan: std::net::IpAddr = "192.168.1.39".parse().unwrap();
+        assert_eq!(
+            ssh_peer_host(node_id, [lan, std::net::IpAddr::V6(overlay)], "pris"),
+            overlay.to_string()
+        );
+        // Without the overlay address, existing LAN preference remains.
+        assert_eq!(ssh_peer_host(node_id, [lan], "pris"), "192.168.1.39");
+        assert_eq!(ssh_peer_host(node_id, std::iter::empty(), "pris"), "pris");
     }
 
     /// `MYCELIUM_HOME` is process-global, so this flow runs in its own process:
