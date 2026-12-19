@@ -182,6 +182,70 @@ impl UpstreamHealth {
     }
 }
 
+/// Build the upstream TLS connector from the configured trust roots. Shared
+/// with discovery health probes so configured and discovered candidates agree
+/// about which certificates are trusted.
+pub(crate) fn tls_connector_for(config: &PalisadeConfig) -> Option<TlsConnector> {
+    match config.get_cert_resolver_and_root_store() {
+        Ok((_, root_store)) => {
+            let client_config = rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore {
+                    roots: root_store.roots.clone(),
+                })
+                .with_no_client_auth();
+            Some(TlsConnector::from(Arc::new(client_config)))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "health TLS trust configuration failed; TLS upstreams are unhealthy");
+            None
+        }
+    }
+}
+
+/// Probe one discovered replica/path using the same dial path traffic uses.
+/// A 2xx response marks it healthy; connection/TLS/status failures fail closed
+/// for this probe. When the lease publishes no health path, the caller falls
+/// back to a bounded TCP/SOCKS handshake.
+pub(crate) async fn probe_discovered(
+    upstream: &ResolvedUpstream,
+    host: &str,
+    path: &str,
+    tls: Option<TlsConnector>,
+) -> bool {
+    let stream = match crate::backend_activity::connect_upstream(upstream).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::debug!(?error, addr = %upstream.addr, "discovered replica connect failed");
+            return false;
+        }
+    };
+    let probe = if upstream.use_tls {
+        let Some(connector) = tls else {
+            return false;
+        };
+        let name = upstream.tls_domain_override.as_deref().unwrap_or(host);
+        let Ok(server_name) = ServerName::try_from(name) else {
+            return false;
+        };
+        match connector.connect(server_name.to_owned(), stream).await {
+            Ok(stream) => probe_http(stream, path, host).await,
+            Err(error) => {
+                tracing::debug!(?error, host, "discovered replica TLS probe failed");
+                return false;
+            }
+        }
+    } else {
+        probe_http(stream, path, host).await
+    };
+    match probe {
+        Ok((status, _)) => (200..300).contains(&status),
+        Err(error) => {
+            tracing::debug!(?error, host, path, "discovered replica HTTP probe failed");
+            false
+        }
+    }
+}
+
 fn health_interval(config: &PalisadeConfig) -> u64 {
     config
         .server
@@ -254,6 +318,7 @@ async fn probe_target(
     tls: Option<TlsConnector>,
 ) -> anyhow::Result<ProbeResult> {
     let stream = crate::backend_activity::connect_upstream(&target.upstream).await?;
+    let path = target.health.path.as_str();
     let (status, body) = if target.upstream.use_tls {
         let connector = tls.ok_or_else(|| anyhow::anyhow!("TLS trust is unavailable"))?;
         let name = target
@@ -263,9 +328,9 @@ async fn probe_target(
             .unwrap_or(&target.host);
         let server_name = ServerName::try_from(name)?.to_owned();
         let stream = connector.connect(server_name, stream).await?;
-        probe_http(stream, target).await?
+        probe_http(stream, path, &target.host).await?
     } else {
-        probe_http(stream, target).await?
+        probe_http(stream, path, &target.host).await?
     };
 
     if status != target.health.expected_status {
@@ -301,7 +366,7 @@ async fn probe_target(
     })
 }
 
-async fn probe_http<S>(stream: S, target: &HealthTarget) -> anyhow::Result<(u16, Vec<u8>)>
+async fn probe_http<S>(stream: S, path: &str, host: &str) -> anyhow::Result<(u16, Vec<u8>)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -312,8 +377,8 @@ where
     });
     let request = Request::builder()
         .method("GET")
-        .uri(&target.health.path)
-        .header(HOST, &target.host)
+        .uri(path)
+        .header(HOST, host)
         .header(ACCEPT, "application/json")
         .header(CONNECTION, "close")
         .body(Empty::<Bytes>::new())?;

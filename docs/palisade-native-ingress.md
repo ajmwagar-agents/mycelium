@@ -45,6 +45,27 @@ Palisade reads the same authenticated catalog as the resolver and
 - stale, malformed, credentialed and remote-loopback endpoint hints are
   discarded.
 
+Lease endpoint hostnames are resolved through the **existing Mycelium
+resolver** (`$MYCELIUM_HOME/dns/active-settings.json`, usually
+`127.0.0.1:5335`), not through a second DNS policy. Palisade does not publish
+records; it only consumes that resolver. Every fresh replica is health-checked
+before it enters the routing snapshot, using its declared `readyz`/`healthz`
+path (or a bounded TCP handshake when none is published). Remote hostname
+replicas are checked over both the direct DNS/overlay path and the native iroh
+service-proxy path when `proxy.json` enables it. Healthy replicas stay ordered
+local-first; an all-unhealthy logical service returns 503.
+
+The generated config enables `mycelium_discovery_health_check = true` with a
+500 ms probe timeout. Setting `mycelium_dns_server` explicitly overrides
+resolver autodiscovery.
+
+Derived routes are scoped to the exact claimed name: two services that share a
+service kind but claim different `.myc` names do not bleed into one another's
+replica pools. When an older `mycelium-frontdoor` `routes.json` exists, first
+config generation migrates its socket upstreams, `service_kind` discovery
+hints, and `require_client_cert` mTLS gates into Palisade `[server.*]`
+locations so retiring frontdoor does not drop those routes or weaken them.
+
 Feature flags remain explicit in the generated config:
 
 ```toml

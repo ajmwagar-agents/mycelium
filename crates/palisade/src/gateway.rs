@@ -740,6 +740,12 @@ pub async fn gateway(
                             ));
                         }
                     };
+                    if route.upstreams.is_empty() {
+                        return Ok::<_, hyper::Error>(make_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            b"503 Service Unavailable: no healthy upstream replica",
+                        ));
+                    }
                     let path_prefix = route.path_to_strip.clone().unwrap_or_default();
                     let out_addr = route
                         .upstreams
