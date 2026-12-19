@@ -19,8 +19,16 @@ It is a client, not a second daemon. Every value comes from the same
 - **Toggles**: daemon start/stop, public relays (shown when the binary has
   `iroh-sync`; the switch reads `public_relays` from `iroh-sync.json`, so it
   agrees with the dashboard), and tunnel restart when a tunnel is configured.
+- **Updates**: the panel shows the tray's own channel, installed/available
+  version, progress and the exact error/permission state. **Check for Updates**
+  reads the signed release the running daemon already trusts; **Install Update**
+  fetches and activates it through the same `mycelium update fetch/apply
+  --write` engine. A channel mismatch or a version older than the installed
+  release disables installation. The tray never changes channels, downgrades
+  silently, or invokes sudo.
 - **Actions**: Open Home (`https://home.myc/`), Open Store
-  (`https://store.myc/`), Spores…, Quit.
+  (`https://store.myc/`), Spores…, Check for Updates, Install Update when
+  available, Quit.
 
 Anything that needs a form, a table, or an explanation opens in the browser at
 `home.myc`; the panel deliberately stops where a native menu stops being the

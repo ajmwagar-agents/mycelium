@@ -189,6 +189,8 @@ sweep_user_services() {
         dev.fpl.mycelium-dns-client$CHANNEL_SUFFIX \
         dev.fpl.mycelium-doh$CHANNEL_SUFFIX \
         dev.fpl.mycelium-menubar$CHANNEL_SUFFIX \
+        dev.fpl.mycelium$CHANNEL_SUFFIX-menubar \
+        dev.fpl.mycelium.canary-menubar \
         dev.fpl.geoded$CHANNEL_SUFFIX \
         dev.fungos.vfs-fuse$CHANNEL_SUFFIX \
         dev.fungos.vfs-content$CHANNEL_SUFFIX \
@@ -288,7 +290,7 @@ remove_binaries() {
     for dir in "$LOCAL_BIN" "$BIN_DIR"; do
         [ -d "$dir" ] || continue
         for name in mycelium myceliumd mycelium-frontdoor mycelium-ingress mycelium-dns-resolver \
-            mycelium-canary geoded iroh-tun soil fpl-bob fungos-vfs fungos-vfs-provider \
+            mycelium-canary geoded iroh-tun soil loam fpl-bob fungos-vfs fungos-vfs-provider \
             fungos-vfs-fetch fungos-vfs-fuse terminal-host; do
             [ -e "$dir/$name" ] || continue
             act "remove $dir/$name" rm -f "$dir/$name"
@@ -346,8 +348,12 @@ purge_state() {
     if [ "$(uname -s)" = Darwin ] && [ -d "$HOME/Applications/fungOS.app" ]; then
         act "remove $HOME/Applications/fungOS.app" rm -rf "$HOME/Applications/fungOS.app"
     fi
-    if [ "$(uname -s)" = Darwin ] && [ -d "$HOME/Applications/Mycelium.app" ]; then
-        act "remove $HOME/Applications/Mycelium.app" rm -rf "$HOME/Applications/Mycelium.app"
+    if [ "$(uname -s)" = Darwin ]; then
+        if [ "$CHANNEL" = canary ] && [ -d "$HOME/Applications/Mycelium Canary.app" ]; then
+            act "remove $HOME/Applications/Mycelium Canary.app" rm -rf "$HOME/Applications/Mycelium Canary.app"
+        elif [ "$CHANNEL" != canary ] && [ -d "$HOME/Applications/Mycelium.app" ]; then
+            act "remove $HOME/Applications/Mycelium.app" rm -rf "$HOME/Applications/Mycelium.app"
+        fi
     fi
 }
 

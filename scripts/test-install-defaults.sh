@@ -186,4 +186,38 @@ grep -q '"trusted_keys": \["aa11", "bb22"\]' "$MYCELIUM_HOME/release-source.json
     || fail "the pinned keys are wrong"
 ok "a pinned release writes its base, channel and keys"
 
+# Existing-install detection is read-only and reports the track without
+# changing the policy or the other channel's state.
+MYCELIUM_HOME=$WORK/existing-home
+BIN_DIR=$WORK/existing-bin
+LOCAL_BIN=$WORK/existing-local
+mkdir -p "$MYCELIUM_HOME" "$BIN_DIR" "$LOCAL_BIN"
+cat >"$BIN_DIR/mycelium" <<'STUB'
+#!/bin/sh
+[ "${1:-}" = "_self-check" ] && { echo "mycelium 9.9.9 protocol 1 iroh-sync=true"; exit 0; }
+exit 0
+STUB
+chmod 755 "$BIN_DIR/mycelium"
+cp "$BIN_DIR/mycelium" "$LOCAL_BIN/mycelium"
+printf '{"channel": "stable"}\n' >"$MYCELIUM_HOME/update-policy.json"
+CHANNEL=stable
+out=$(report_existing_install)
+printf '%s\n' "$out" | grep -q 'existing install: mycelium 9.9.9' \
+    || fail "existing install version/channel was not reported"
+printf '%s\n' "$out" | grep -q 'updates/repairs in place' \
+    || fail "same-track update/repair was not described"
+ok "installer detects an existing same-track install for update/repair"
+
+# Installed binaries are checked against the staged payload before a release
+# directory is cleaned up, so a partial copy cannot be reported as installed.
+BIN_SRC=$WORK/payload
+BIN_DIR=$WORK/verify-bin
+LOCAL_BIN=$WORK/verify-local
+mkdir -p "$BIN_SRC" "$BIN_DIR" "$LOCAL_BIN"
+cp "$WORK/existing-bin/mycelium" "$BIN_SRC/mycelium"
+cp "$BIN_SRC/mycelium" "$BIN_DIR/mycelium"
+cp "$BIN_SRC/mycelium" "$LOCAL_BIN/mycelium"
+verify_installed_binary >/dev/null
+ok "installed binaries match the staged payload digest"
+
 printf 'all install default tests passed\n'
