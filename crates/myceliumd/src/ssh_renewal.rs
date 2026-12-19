@@ -30,11 +30,13 @@ pub fn issue(
         return None;
     }
     Some(
-        issue_inner(request, now, &ca, access, authorized_cas).unwrap_or_else(|error| SshRenewalResponse {
-            request_id: request.request_id.clone(),
-            certificate: None,
-            expires_at: None,
-            error: Some(error),
+        issue_inner(request, now, &ca, access, authorized_cas).unwrap_or_else(|error| {
+            SshRenewalResponse {
+                request_id: request.request_id.clone(),
+                certificate: None,
+                expires_at: None,
+                error: Some(error),
+            }
         }),
     )
 }
@@ -66,7 +68,8 @@ fn issue_inner(
     } else {
         None
     };
-    let certificate = sign_certificate(request, &binding, serial, now, ca, delegation_id.as_deref())?;
+    let certificate =
+        sign_certificate(request, &binding, serial, now, ca, delegation_id.as_deref())?;
     let expires_at = ssh_key::Certificate::from_openssh(&certificate)
         .map_err(|e| e.to_string())?
         .valid_before();
@@ -484,9 +487,6 @@ fn validate_replacement(
         || new.valid_principals().is_empty()
     {
         return Err("renewed certificate changed key/type, has unsupported options, empty principals or inconsistent expiry".into());
-    }
-    Ok(())
-}
     }
     Ok(())
 }

@@ -113,7 +113,10 @@ pub fn prune_stale(home: &Path, now: u64, max_age_secs: u64) -> Result<(u64, usi
     if let Ok(entries) = std::fs::read_dir(&artifacts) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|extension| extension == "part") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "part")
+            {
                 candidates.push(path);
             }
         }
@@ -121,7 +124,10 @@ pub fn prune_stale(home: &Path, now: u64, max_age_secs: u64) -> Result<(u64, usi
     if let Ok(entries) = std::fs::read_dir(home) {
         for entry in entries.flatten() {
             let path = entry.path();
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
             if name.contains(".tmp-") || name.ends_with(".tmp") {
                 candidates.push(path);
             }

@@ -1925,7 +1925,6 @@ mod tests {
             unix_users: BTreeSet::new(),
         };
         assert!(!open.permits_ssh_user_ca(Some("network-admin"), Some("ajmwagar")));
-
     }
 
     #[test]

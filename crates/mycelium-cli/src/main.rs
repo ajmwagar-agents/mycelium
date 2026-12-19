@@ -2353,8 +2353,9 @@ async fn ssh_health_command(args: &[String]) -> Result<Vec<String>, ClientError>
             let mut client = connect().await?;
             let status = client.call(&Request::SshStatus).await?;
             if args.iter().any(|arg| arg == "--json") {
-                return Ok(vec![serde_json::to_string(&status)
-                    .map_err(|error| err_usage(&format!("serialize SSH status: {error}")))?]);
+                return Ok(vec![serde_json::to_string(&status).map_err(|error| {
+                    err_usage(&format!("serialize SSH status: {error}"))
+                })?]);
             }
             let mut lines = Vec::new();
             if let Some(local) = status.get("local") {
@@ -2382,7 +2383,12 @@ async fn ssh_health_command(args: &[String]) -> Result<Vec<String>, ClientError>
 }
 
 fn render_ssh_health(label: &str, health: &serde_json::Value) -> String {
-    let get = |key: &str| health.get(key).and_then(|value| value.as_str()).unwrap_or("?");
+    let get = |key: &str| {
+        health
+            .get(key)
+            .and_then(|value| value.as_str())
+            .unwrap_or("?")
+    };
     format!(
         "{label}: verdict={} certificate={} listening={} sessions={} renewal_after={} access={} grants={} authorities={} disk={} free={}",
         get("verdict"),
@@ -2427,7 +2433,10 @@ async fn disk_command(args: &[String]) -> Result<Vec<String>, ClientError> {
             if let Ok(entries) = std::fs::read_dir(&artifacts) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.extension().is_some_and(|extension| extension == "part") {
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "part")
+                    {
                         if let Ok(metadata) = std::fs::metadata(&path) {
                             reclaimable += metadata.len();
                         }

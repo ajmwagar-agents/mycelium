@@ -145,7 +145,10 @@ pub fn collect(
     };
     let enforcement = enforcement_state(now);
     let (disk_available, disk_state) = match crate::disk::available_bytes(&directory) {
-        Ok(available) => (Some(available), crate::disk::state(available).label().to_string()),
+        Ok(available) => (
+            Some(available),
+            crate::disk::state(available).label().to_string(),
+        ),
         Err(_) => (None, "unknown".to_string()),
     };
 
@@ -205,6 +208,9 @@ mod tests {
         assert_eq!(enforcement_label(1_000, None), "unknown");
         assert_eq!(enforcement_label(1_000, Some(0)), "unknown");
         assert_eq!(enforcement_label(1_000, Some(900)), "ok");
-        assert_eq!(enforcement_label(1_000 + ENFORCEMENT_STALE_SECS + 1, Some(1_000)), "stale");
+        assert_eq!(
+            enforcement_label(1_000 + ENFORCEMENT_STALE_SECS + 1, Some(1_000)),
+            "stale"
+        );
     }
 }

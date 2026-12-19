@@ -1515,9 +1515,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("more than one fleet scope"), "{error}");
-
     }
-
 
     fn ssh_ca_authority(
         root: &ed25519_dalek::SigningKey,
@@ -1530,9 +1528,7 @@ mod tests {
             root,
             AuthorityStatement::Delegate {
                 delegation_id: "ssh-ca-1".into(),
-                subject: mycelium_peer_protocol::encode_hex(
-                    subject.verifying_key().as_bytes(),
-                ),
+                subject: mycelium_peer_protocol::encode_hex(subject.verifying_key().as_bytes()),
                 capabilities: vec![AuthorityCapability::SshUserCa {
                     roles: BTreeSet::from(["operator".into()]),
                     unix_users: BTreeSet::new(),
@@ -1550,8 +1546,9 @@ mod tests {
         let root = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         let delegate = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
         let (mut p, grant) = signed_fixture();
-        p.authority_roots =
-            BTreeSet::from([mycelium_peer_protocol::encode_hex(root.verifying_key().as_bytes())]);
+        p.authority_roots = BTreeSet::from([mycelium_peer_protocol::encode_hex(
+            root.verifying_key().as_bytes(),
+        )]);
         p.ssh_ca = SshCaPolicy {
             mode: SshCaMode::Delegated,
             keep_installed: false,
@@ -1566,7 +1563,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.ssh_ca_mode, "delegated");
-        assert_eq!(plan.ssh_ca_source, "/var/lib/mycelium/access/ssh-user-ca.pub");
+        assert_eq!(
+            plan.ssh_ca_source,
+            "/var/lib/mycelium/access/ssh-user-ca.pub"
+        );
         assert_eq!(plan.ssh_user_cas.len(), 1);
         assert_eq!(
             plan.ssh_user_cas[0].subject,
@@ -1598,6 +1598,5 @@ mod tests {
             15,
         );
         assert!(result.is_err());
-
     }
 }

@@ -1936,8 +1936,8 @@ fn parse_timestamp(args: &[String], flag: &str) -> Result<Option<u64>, String> {
 
 /// Hex Ed25519 public key from an OpenSSH `ssh-ed25519` public-key file.
 pub(crate) fn ssh_key_hex_from_public(path: &Path) -> Result<String, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let text =
+        fs::read_to_string(path).map_err(|error| format!("read {}: {error}", path.display()))?;
     let mut fields = text.split_whitespace();
     if fields.next() != Some("ssh-ed25519") {
         return Err("key is not an ssh-ed25519 public key".into());
@@ -2925,19 +2925,16 @@ mod tests {
         );
         assert!(parse_role_principals("ajmwagar", "mycelium-role-network-admin\n").is_ok());
         assert!(parse_role_principals("ajmwagar", "somebody-else\n").is_err());
+    }
+
     #[test]
     fn ca_delegation_round_trips_an_openssh_ca_key() {
         let hex_key = "07".repeat(32);
         let line = ssh_ed25519_line_from_hex(&hex_key).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "mycelium-ca-delegation-{}.pub",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("mycelium-ca-delegation-{}.pub", std::process::id()));
         fs::write(&path, format!("{line}\n")).unwrap();
-        assert_eq!(
-            ssh_key_hex_from_public(&path).unwrap(),
-            hex_key
-        );
+        assert_eq!(ssh_key_hex_from_public(&path).unwrap(), hex_key);
         let args = vec![
             "ca-delegation".to_string(),
             "--ca-public".to_string(),

@@ -653,7 +653,10 @@ management username; an explicit `--user` takes precedence over the profile.
 Mycelium never infers a shared `fpladmin` fallback.
 
 The daemon derives the destination, Unix user, port, and optional ProxyJump
-from inventory targets such as `host:2222@gateway`. The CLI prefers the current
+from inventory targets such as `host:2222@gateway`, or from the converged peer
+mesh when no inventory device matches. Peer targets prefer the
+identity-derived iroh-tun overlay address once topology has observed it,
+falling back to the LAN/ULA ordering and hostname. The CLI prefers the current
 personal `$MYCELIUM_HOME/ssh/user-cert.pub`; a device-specific certificate is
 a legacy fallback only. It uses only the selected identity and
 certificate, so missing material fails loudly instead of silently falling back

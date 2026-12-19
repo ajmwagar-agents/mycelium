@@ -358,7 +358,9 @@ impl Mesh {
                                 if ready { "ready" } else { "downloading" }.into(),
                             );
                         }
-                        if let Err(error) = collector.publish(PeerEvent::Health(health.clone())).await {
+                        if let Err(error) =
+                            collector.publish(PeerEvent::Health(health.clone())).await
+                        {
                             eprintln!("myceliumd: publish local health: {error}");
                         }
                         // SSH health rides the same signed fleet feed. It is
