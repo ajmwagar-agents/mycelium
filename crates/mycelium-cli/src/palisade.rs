@@ -36,16 +36,39 @@ pub struct Paths {
 impl Paths {
     pub fn discover(home: &Path) -> Self {
         let dir = home.join("palisade");
+        let config = dir.join("config.toml");
+        // Preserve the loopback target the installed ingress already forwards
+        // to. A host may have chosen a custom port (e.g. 10443) because another
+        // service owns 8443; migrating must not silently move the ingress.
+        let listen = crate::frontdoor::installed_listen()
+            .or_else(|| configured_listen(&config))
+            .unwrap_or_else(|| {
+                DEFAULT_LISTEN
+                    .parse()
+                    .expect("default palisade listen is valid")
+            });
         Self {
             home: home.to_path_buf(),
-            config: dir.join("config.toml"),
+            config,
             binary: home.join("bin/palisade"),
             dir,
-            listen: DEFAULT_LISTEN
-                .parse()
-                .expect("default palisade listen is valid"),
+            listen,
         }
     }
+}
+
+fn configured_listen(path: &Path) -> Option<SocketAddr> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("listen_addr") else {
+            continue;
+        };
+        let value = rest.trim_start().strip_prefix('=')?.trim();
+        let value = value.strip_prefix('"')?.strip_suffix('"')?;
+        return value.parse().ok();
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
