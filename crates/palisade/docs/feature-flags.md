@@ -100,3 +100,27 @@ mycelium_service_proxy = "socks5h://127.0.0.1:1080"
 
 `mycelium palisade install` includes this line when
 `$MYCELIUM_HOME/proxy.json` is enabled and loopback-bound.
+
+## Discovery replica health and DNS
+
+When `mycelium_discovery_health_check = true`, `mycelium_service_discovery`
+probes every replica and path in the fresh lease catalog concurrently before
+admitting it to the routing snapshot. A replica's `readyz` (or `healthz`) path
+is probed with a bounded HTTP request; leases without a probe path fall back to
+a bounded TCP/SOCKS handshake. Remote hostname endpoints are checked over both
+the direct resolved path and the configured Mycelium SOCKS/iroh proxy path.
+Unhealthy replicas are dropped for that refresh, healthy replicas remain
+ordered local-first, and an all-unhealthy logical service returns 503 rather
+than silently routing to a dead origin.
+
+```toml
+[features]
+mycelium_dns_server = "127.0.0.1:5335"
+mycelium_discovery_health_check = true
+mycelium_discovery_health_timeout_ms = 500
+```
+
+`mycelium_dns_server` is optional: when omitted, Palisade reads the existing
+resolver listener from `$MYCELIUM_HOME/dns/active-settings.json` (beside
+`mycelium_bin`). Palisade does not define DNS records or policy; it only uses
+the already-running Mycelium resolver to resolve lease endpoint names.

@@ -140,10 +140,27 @@ pub struct FeaturesConfig {
 
     /// Optional loopback SOCKS5/HTTP proxy from `myceliumd` (`proxy.json`)
     /// used to reach remote leases over the native `mycelium/service/1` iroh
-    /// proxy. Only remote discovered hostname endpoints use it; local
-    /// upstreams and numeric overlay addresses stay direct.
+    /// proxy. Remote hostname endpoints are checked and routed over both the
+    /// direct resolved path and this proxy when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mycelium_service_proxy: Option<String>,
+
+    /// Existing Mycelium DNS resolver endpoint (for example
+    /// `127.0.0.1:5335`). When unset, Palisade reads the configured resolver
+    /// listener from the Mycelium DNS active settings beside `mycelium_bin`
+    /// and falls back to the host resolver only if none is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mycelium_dns_server: Option<String>,
+
+    /// Health-check every discovered replica/path before admitting it to
+    /// routing. Failure of one replica removes it from this refresh's
+    /// candidate set without hiding the other replicas of the logical service.
+    #[serde(default)]
+    pub mycelium_discovery_health_check: bool,
+
+    /// Per-probe timeout for discovered replica health checks.
+    #[serde(default = "default_mycelium_discovery_health_timeout_ms")]
+    pub mycelium_discovery_health_timeout_ms: u64,
 }
 
 impl Default for FeaturesConfig {
@@ -154,12 +171,19 @@ impl Default for FeaturesConfig {
             mycelium_bin: default_mycelium_bin(),
             mycelium_service_refresh_secs: default_mycelium_service_refresh_secs(),
             mycelium_service_proxy: None,
+            mycelium_dns_server: None,
+            mycelium_discovery_health_check: false,
+            mycelium_discovery_health_timeout_ms: default_mycelium_discovery_health_timeout_ms(),
         }
     }
 }
 
 fn default_mycelium_bin() -> PathBuf {
     PathBuf::from("mycelium")
+}
+
+fn default_mycelium_discovery_health_timeout_ms() -> u64 {
+    500
 }
 
 fn default_mycelium_service_refresh_secs() -> u64 {
@@ -362,11 +386,11 @@ impl PalisadeConfig {
         }
         let kind = host_kind(host)?;
         let mut upstreams = discovered(&kind);
-        if upstreams.is_empty() {
-            return None;
-        }
         upstreams
             .sort_by_key(|upstream| (upstream.priority, Reverse(upstream.weight), upstream.index));
+        // Keep a fresh catalog name even when every discovered replica is
+        // unhealthy. The gateway turns the empty upstream set into 503 rather
+        // than falsely claiming the name has no app or panicking on `first()`.
         Some(ResolvedRoute {
             host: host.to_string(),
             path_to_strip: None,
