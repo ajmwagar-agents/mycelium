@@ -83,6 +83,7 @@ OPERATOR=ask
 GEODE=ask
 DNS=yes
 FRONTDOOR=ask
+PALISADE=ask
 TRUST_CERT=ask
 PROFILE=full
 VFS_ROLE=full
@@ -162,6 +163,10 @@ Components:
                          loopback HTTPS frontdoor plus its ingress services
                          (default yes; runs on its own service so a node profile
                          keeps the ingress without the operator surface)
+  --palisade / --no-palisade
+                         install Palisade as the native ingress service instead
+                         of mycelium-frontdoor; uses the same certificate and
+                         ingress sockets, deriving routes from service leases
 
 Profiles:
   --profile NAME         preset components: full (default), canvas, node, flash,
@@ -541,20 +546,20 @@ install_mycelium() {
             die "cargo build failed"
         fi
         if ! ( cd "$src" && run cargo build --release --locked \
-            -p myceliumd -p mycelium-frontdoor -p mycelium-driver-dnsmasq -p geoded ); then
+            -p myceliumd -p mycelium-frontdoor -p palisade -p mycelium-driver-dnsmasq -p geoded ); then
             die "cargo build failed"
         fi
         BIN_SRC="$src/target/release"
     fi
     mkdir -p "$BIN_DIR" "$LOCAL_BIN"
-    for name in mycelium myceliumd mycelium-frontdoor mycelium-ingress mycelium-dns-resolver geoded mycelium-vfs; do
+    for name in mycelium myceliumd mycelium-frontdoor palisade mycelium-ingress mycelium-dns-resolver geoded mycelium-vfs; do
         if [ -f "$BIN_SRC/$name" ]; then
             install_atomic "$BIN_SRC/$name" "$BIN_DIR/$name"
         else
             warn "prebuilt $name missing; that service will be unavailable"
         fi
     done
-    for name in mycelium myceliumd mycelium-frontdoor mycelium-ingress geoded mycelium-vfs; do
+    for name in mycelium myceliumd mycelium-frontdoor palisade mycelium-ingress geoded mycelium-vfs; do
         if [ -f "$BIN_SRC/$name" ]; then install_atomic "$BIN_SRC/$name" "$LOCAL_BIN/$name"; fi
     done
     if [ -f "$BIN_SRC/mycelium-dns-resolver" ] && [ ! -L "$LOCAL_BIN/mycelium-dns-resolver" ]; then
@@ -739,15 +744,34 @@ install_dns() {
 install_frontdoor() {
     MYC="$LOCAL_BIN/mycelium"
     if [ "$DRY_RUN" = 1 ]; then
-        note "would install the loopback frontdoor and its ingress services"
+        if [ "$PALISADE" = yes ]; then
+            note "would install native Palisade ingress and its systemd/OpenRC service"
+        else
+            note "would install the loopback frontdoor and its ingress services"
+        fi
         return 0
     fi
     [ -x "$MYC" ] || die "mycelium was not installed"
+    trust=0
+    if [ "$TRUST_CERT" = yes ] \
+        || { [ "$TRUST_CERT" = ask ] && ask_yes "Trust the generated frontdoor CA in your login keychain?" yes; }; then
+        trust=1
+    fi
+    if [ "$PALISADE" = yes ]; then
+        if [ ! -x "$BIN_DIR/palisade" ]; then
+            die "palisade was not installed; rebuild and pass a directory containing palisade"
+        fi
+        if [ "$trust" = 1 ]; then
+            run "$MYC" palisade install --write --trust-cert
+        else
+            run "$MYC" palisade install --write
+        fi
+        return 0
+    fi
     # `frontdoor install` writes the frontdoor plus the ingress HTTPS/HTTP
     # service definitions and loads them; the ingress is what publishes the
     # .myc names, so it is not optional once this component runs.
-    if [ "$TRUST_CERT" = yes ] \
-        || { [ "$TRUST_CERT" = ask ] && ask_yes "Trust the generated frontdoor CA in your login keychain?" yes; }; then
+    if [ "$trust" = 1 ]; then
         run "$MYC" frontdoor install --write --trust-cert
     else
         run "$MYC" frontdoor install --write
@@ -2006,6 +2030,8 @@ parse_args() {
             --no-dns) DNS=no; shift ;;
             --frontdoor) FRONTDOOR=yes; declared FRONTDOOR; shift ;;
             --no-frontdoor) FRONTDOOR=no; declared FRONTDOOR; shift ;;
+            --palisade) PALISADE=yes; FRONTDOOR=yes; declared PALISADE; declared FRONTDOOR; shift ;;
+            --no-palisade) PALISADE=no; declared PALISADE; shift ;;
             --profile) [ $# -ge 2 ] || die "--profile needs a name"; PROFILE=$2; shift 2 ;;
             --vfs-role) [ $# -ge 2 ] || die "--vfs-role needs full or cache"; VFS_ROLE=$2; declared VFS_ROLE; shift 2 ;;
             --trust-cert) TRUST_CERT=yes; shift ;;
@@ -2254,6 +2280,17 @@ main() {
     choose BOB "$LOCAL_COMPONENT_DEFAULT" "Install build offload (fpl-bob + sccache)?"
     choose OPERATOR yes "Configure the operator surface (skills, completions, update policy)?"
     choose FRONTDOOR yes "Install the loopback frontdoor and its ingress services?"
+    if [ "$FRONTDOOR" = yes ]; then
+        if [ "$PALISADE" = ask ]; then
+            if ask_yes "Use native Palisade instead of mycelium-frontdoor for .myc ingress?" no; then
+                PALISADE=yes
+            else
+                PALISADE=no
+            fi
+        fi
+    else
+        PALISADE=no
+    fi
     choose GEODE no "Install the optional geode credential broker?"
     if [ "$ENROLL" = ask ]; then
         if ask_yes "Enroll or repair this node's fleet membership?" yes; then ENROLL=yes; else ENROLL=no; fi

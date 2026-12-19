@@ -1,0 +1,23 @@
+{
+  "generation": 1,
+  "routeHost": "fixture-node",
+  "routes": [
+    {
+      "addr": "127.0.0.1:9999",
+      "domain": "live.myc",
+      "path": "/",
+      "readiness": {
+        "expectedStatus": 204,
+        "path": "/healthz"
+      },
+      "routeHost": "fixture-node",
+      "serviceId": "fixture-service",
+      "serviceName": "http",
+      "sourceName": "native",
+      "useTls": false,
+      "vm": "fixture-vm"
+    }
+  ],
+  "source": "native",
+  "sourceName": "native"
+}

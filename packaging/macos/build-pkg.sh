@@ -109,7 +109,7 @@ stage=$WORK/root
 unpack=$WORK/unpack
 mkdir -p "$stage/usr/local/libexec/mycelium" "$stage/usr/local/bin" "$unpack"
 tar -C "$unpack" -xzf "$ARCHIVE"
-for binary in mycelium myceliumd mycelium-frontdoor mycelium-ingress mycelium-dns-resolver geoded mycelium-vfs iroh-tun; do
+for binary in mycelium myceliumd mycelium-frontdoor palisade mycelium-ingress mycelium-dns-resolver geoded mycelium-vfs iroh-tun; do
     [ -f "$unpack/$binary" ] || die "$ARCHIVE has no $binary"
     install -m 755 "$unpack/$binary" "$stage/usr/local/libexec/mycelium/$binary"
 done

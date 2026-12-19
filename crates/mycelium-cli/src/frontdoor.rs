@@ -898,6 +898,88 @@ async fn renew(args: &[String]) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// Install the privileged-socket ingress units that move raw bytes from
+/// `:443` to the active loopback ingress (frontdoor or Palisade) and answer
+/// `:80` with a redirect. The listener owner stays keyless.
+pub(crate) fn install_palisade_ingress(
+    home: &Path,
+    listen: SocketAddr,
+    ingress_explicit: Option<&Path>,
+    write: bool,
+) -> Result<Vec<String>, String> {
+    let mut paths = Paths::discover(home);
+    let source = find_binary("mycelium-ingress", ingress_explicit, &paths.ingress_bin)?;
+    if !write {
+        return Ok(vec![format!(
+            "would install {} from {} and point ingress at {listen}",
+            paths.ingress_bin.display(),
+            source.display()
+        )]);
+    }
+    create_private_dir(&paths.dir)?;
+    let ingress_bin = install_binary(&source, &paths.ingress_bin)?;
+    install_ingress_services(&paths, listen, &ingress_bin)?;
+    match platform()? {
+        Platform::Macos => {
+            bootstrap(
+                INGRESS_HTTPS_LABEL,
+                &launch_agent_path(INGRESS_HTTPS_LABEL)?,
+            )?;
+            bootstrap(INGRESS_HTTP_LABEL, &launch_agent_path(INGRESS_HTTP_LABEL)?)?;
+        }
+        Platform::Linux => {
+            run_privileged("systemctl", &["daemon-reload".to_owned()])?;
+            run_privileged(
+                "systemctl",
+                &[
+                    "enable".to_owned(),
+                    "--now".to_owned(),
+                    INGRESS_HTTPS_SOCKET_UNIT.to_owned(),
+                    INGRESS_HTTP_SOCKET_UNIT.to_owned(),
+                ],
+            )?;
+            run_privileged(
+                "systemctl",
+                &["restart".to_owned(), INGRESS_HTTPS_SOCKET_UNIT.to_owned()],
+            )?;
+            run_privileged(
+                "systemctl",
+                &["restart".to_owned(), INGRESS_HTTP_SOCKET_UNIT.to_owned()],
+            )?;
+        }
+    }
+    paths.listen = listen;
+    Ok(vec![format!(
+        "installed {} and pointed :443/:80 ingress at {listen}",
+        paths.ingress_bin.display()
+    )])
+}
+
+/// Reuse the local frontdoor's CA and leaf certificate for a native Palisade
+/// installation. Both ingresses serve the same `.myc` names, so minting a
+/// second trust anchor would make one host require two browser trust decisions.
+pub(crate) fn prepare_palisade_certificate(
+    home: &Path,
+    trust: bool,
+    write: bool,
+) -> Result<CertificateMaterial, String> {
+    let paths = Paths::discover(home);
+    let mut options = InstallOptions::new();
+    options.home = home.to_path_buf();
+    options.trust = trust;
+    options.write = write;
+    options.dry_run = !write;
+    let mut actions = Vec::new();
+    if write {
+        create_private_dir(&paths.dir)?;
+    }
+    let material = prepare_certificate(&paths, &options, &mut actions)?;
+    if write && trust {
+        trust_certificate(material.trust_anchor())?;
+    }
+    Ok(material)
+}
+
 pub async fn install_default(home: &Path, trust: bool) -> Result<Vec<String>, String> {
     let mut options = InstallOptions::new();
     options.home = home.to_path_buf();

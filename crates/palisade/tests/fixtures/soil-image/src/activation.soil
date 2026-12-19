@@ -1,0 +1,29 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+; Pure, bounded compile of an ingress manifest to the native RouteSet wire
+; shape. No host capability is used: the same inputs always produce the same
+; JSON, which is what lets activation be compared and CAS-checked.
+
+(defun ingress/readiness ()
+  (list (list :path "/healthz") (list :expectedStatus 204)))
+
+(defun ingress/route (addr)
+  (list
+    (list :sourceName "native")
+    (list :routeHost "fixture-node")
+    (list :vm "fixture-vm")
+    (list :serviceId "fixture-service")
+    (list :serviceName "http")
+    (list :domain "live.myc")
+    (list :path "/")
+    (list :addr addr)
+    (list :useTls false)
+    (list :readiness (ingress/readiness))))
+
+(defun ingress/route-set (generation addr)
+  (json-encode
+    (list
+      (list :source "native")
+      (list :sourceName "native")
+      (list :routeHost "fixture-node")
+      (list :generation generation)
+      (list :routes (list (ingress/route addr))))))

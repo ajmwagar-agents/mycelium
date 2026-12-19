@@ -1,0 +1,21 @@
+# Declarative ingress manifest for the isolated live-activation proof.
+#
+# This is the Soil-side intent: no commands, no secrets, no Fab source. The
+# native runtime compiles it to a RouteSet and publishes it to the running
+# ingress admin surface, which applies the existing generation/digest/readiness/
+# drain mechanisms.
+schema = "mycelium.ingress.v1"
+
+[activation]
+generation = 1
+drain = "in-flight"
+fail_closed = true
+
+[[routes]]
+source = "native"
+source_name = "native"
+route_host = "fixture-node"
+domain = "live.myc"
+path = "/"
+readiness_path = "/healthz"
+readiness_expect = 204

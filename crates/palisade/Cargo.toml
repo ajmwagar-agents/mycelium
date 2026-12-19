@@ -1,0 +1,44 @@
+[package]
+name = "palisade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Mycelium/fungOS edge ingress with service lease discovery and health-gated failover"
+publish = false
+
+[[bin]]
+name = "palisade"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1.10.0"
+fpl-resource-observation.workspace = true
+http-body-util = "0.1.2"
+hyper = { version = "1.5.2", features = ["client", "server"] }
+hyper-rustls = { version = "0.27.5" }
+hyper-util = { version = "0.1.10", features = ["full"] }
+prometheus = "0.13.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rcgen = { version = "0.13.2", features = ["x509-parser"] }
+rustls = { version = "0.23.21", features = ["aws_lc_rs"] }
+rustls-pemfile = "2.2.0"
+serde = { version = "1.0.217", features = ["derive"] }
+serde_json = "1.0"
+time = "0.3.37"
+tokio = { version = "1.43.0", features = ["full"] }
+tokio-rustls = "0.26.1"
+tokio-stream = "0.1.17"
+toml = "0.8.20"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
+lazy_static = "1.4"
+anyhow = "1.0.100"
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+subtle = "2.5"
+arc-swap = "1.7"
+mycelium-dns-policy.workspace = true
+
+[dev-dependencies]
+serde_json = "1.0"
