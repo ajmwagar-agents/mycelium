@@ -80,3 +80,19 @@ jobs:
           name: mycelium-cli-macos-arm64
           path: target/release/mycelium
           if-no-files-found: error
+
+  release-gate-smoke:
+    # Fast PR smoke only: validates the release gate wiring and inputs.
+    # Full QEMU acceptance runs on the release host before publish/promotion and
+    # requires a self-hosted KVM/nbd runner with the pinned image.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU tooling
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+      - name: Validate gate and release wiring
+        run: |
+          bash -n scripts/release-qemu-acceptance.sh
+          bash -n scripts/release.sh
+          scripts/release-qemu-acceptance.sh --smoke --no-require-vfs
+          scripts/test-release-qemu-acceptance.sh
