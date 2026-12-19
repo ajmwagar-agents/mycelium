@@ -59,6 +59,13 @@ The generated config enables `mycelium_discovery_health_check = true` with a
 500 ms probe timeout. Setting `mycelium_dns_server` explicitly overrides
 resolver autodiscovery.
 
+Derived routes are scoped to the exact claimed name: two services that share a
+service kind but claim different `.myc` names do not bleed into one another's
+replica pools. When an older `mycelium-frontdoor` `routes.json` exists, first
+config generation migrates its socket upstreams, `service_kind` discovery
+hints, and `require_client_cert` mTLS gates into Palisade `[server.*]`
+locations so retiring frontdoor does not drop those routes or weaken them.
+
 Feature flags remain explicit in the generated config:
 
 ```toml

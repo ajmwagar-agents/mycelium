@@ -45,6 +45,10 @@ pub struct DiscoveryState {
 #[derive(Clone, Default)]
 struct Snapshot {
     by_kind: BTreeMap<String, Vec<ResolvedUpstream>>,
+    /// Exact candidates grouped by the claimed service name. Derived `.myc`
+    /// routes use this so two services sharing one kind do not bleed into each
+    /// other's logical name.
+    by_host: BTreeMap<String, Vec<ResolvedUpstream>>,
     /// Canonical service names from fresh observations to their service kind.
     hosts: BTreeMap<String, String>,
 }
@@ -54,26 +58,30 @@ impl DiscoveryState {
         Self::default()
     }
 
-    /// Configured upstream candidates discovered for `kind`.
+    /// Configured upstream candidates discovered for `kind`, or exact
+    /// candidates for a synthetic `host:<name>` key used by derived routes.
     pub fn upstreams(&self, kind: &str) -> Vec<ResolvedUpstream> {
-        self.snapshot
+        let snapshot = self
+            .snapshot
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .by_kind
-            .get(kind)
-            .cloned()
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(host) = kind.strip_prefix("host:") {
+            snapshot.by_host.get(host).cloned().unwrap_or_default()
+        } else {
+            snapshot.by_kind.get(kind).cloned().unwrap_or_default()
+        }
     }
 
-    /// Service kind claimed by a fresh observation for `host`.
+    /// Synthetic lookup key for a claimed host name. Configured kind-based
+    /// routes still use real service kinds directly.
     pub fn kind_for_host(&self, host: &str) -> Option<String> {
         let host = normalize_host(host)?;
         self.snapshot
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .hosts
-            .get(&host)
-            .cloned()
+            .get_key_value(&host)
+            .map(|(host, _)| format!("host:{host}"))
     }
 
     pub fn kinds(&self) -> Vec<String> {
@@ -216,6 +224,7 @@ struct Candidate {
     local: bool,
     endpoint: String,
     label: Option<String>,
+    names: Vec<String>,
     address: CandidateAddress,
     port: u16,
     use_tls: bool,
@@ -235,6 +244,7 @@ struct RawCatalog {
 
 struct ResolvedEntry {
     kind: String,
+    names: Vec<String>,
     local: bool,
     endpoint: String,
     probe_host: String,
@@ -250,8 +260,10 @@ fn parse_catalog_raw(local_node: &str, catalog: &Value, now: u64) -> Result<RawC
     // observation only becomes a route host when a fresh application-owned
     // lease claims it and the shared naming rule accepts it.
     let mut hosts = BTreeMap::new();
+    let mut names_by_service: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for claim in claimed_services(&catalog, now).map_err(|error| error.to_string())? {
         let kind = claim.kind.clone();
+        names_by_service.insert(claim.service_id.clone(), claim.names.clone());
         for name in claim.names {
             hosts.insert(name, kind.clone());
         }
@@ -275,6 +287,10 @@ fn parse_catalog_raw(local_node: &str, catalog: &Value, now: u64) -> Result<RawC
             .get("node_name")
             .cloned()
             .or_else(|| (!node.is_empty()).then(|| node.to_owned()));
+        let names = names_by_service
+            .get(&observation.service_id.0)
+            .cloned()
+            .unwrap_or_default();
         let health_path = observation
             .value
             .attributes
@@ -294,6 +310,7 @@ fn parse_catalog_raw(local_node: &str, catalog: &Value, now: u64) -> Result<RawC
                 local,
                 endpoint,
                 label: label.clone(),
+                names: names.clone(),
                 address,
                 port,
                 use_tls,
@@ -339,6 +356,7 @@ async fn resolve_catalog_with(
                 }
                 entries.push(ResolvedEntry {
                     kind: kind.clone(),
+                    names: candidate.names.clone(),
                     local: candidate.local,
                     endpoint: candidate.endpoint.clone(),
                     probe_host: probe_host.clone(),
@@ -372,6 +390,7 @@ async fn resolve_catalog_with(
                 if seen.insert(key) {
                     entries.push(ResolvedEntry {
                         kind: kind.clone(),
+                        names: candidate.names.clone(),
                         local: candidate.local,
                         endpoint: candidate.endpoint.clone(),
                         probe_host: probe_host.clone(),
@@ -444,40 +463,49 @@ async fn resolve_catalog_with(
     }
 
     let mut grouped: BTreeMap<String, Vec<(bool, String, ResolvedUpstream)>> = BTreeMap::new();
+    let mut grouped_hosts: BTreeMap<String, Vec<(bool, String, ResolvedUpstream)>> =
+        BTreeMap::new();
     for (index, entry) in entries.into_iter().enumerate() {
         if !healthy[index] {
             continue;
         }
-        grouped
-            .entry(entry.kind)
-            .or_default()
-            .push((entry.local, entry.endpoint, entry.upstream));
-    }
-    let mut by_kind = BTreeMap::new();
-    for (kind, mut resolved) in grouped {
-        resolved.sort_by(|left, right| {
-            right
-                .0
-                .cmp(&left.0)
-                .then_with(|| left.1.cmp(&right.1))
-                .then_with(|| left.2.addr.to_string().cmp(&right.2.addr.to_string()))
-                .then_with(|| left.2.use_tls.cmp(&right.2.use_tls))
-                .then_with(|| left.2.proxy.is_some().cmp(&right.2.proxy.is_some()))
-        });
-        let upstreams: Vec<ResolvedUpstream> = resolved
-            .into_iter()
-            .enumerate()
-            .map(|(index, (_, _, mut upstream))| {
-                upstream.index = index;
-                upstream
-            })
-            .collect();
-        if !upstreams.is_empty() {
-            by_kind.insert(kind, upstreams);
+        let item = (entry.local, entry.endpoint, entry.upstream);
+        grouped.entry(entry.kind).or_default().push(item.clone());
+        for name in entry.names {
+            grouped_hosts.entry(name).or_default().push(item.clone());
         }
     }
+    fn finish_groups(
+        groups: BTreeMap<String, Vec<(bool, String, ResolvedUpstream)>>,
+    ) -> BTreeMap<String, Vec<ResolvedUpstream>> {
+        let mut out = BTreeMap::new();
+        for (key, mut resolved) in groups {
+            resolved.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then_with(|| left.1.cmp(&right.1))
+                    .then_with(|| left.2.addr.to_string().cmp(&right.2.addr.to_string()))
+                    .then_with(|| left.2.use_tls.cmp(&right.2.use_tls))
+                    .then_with(|| left.2.proxy.is_some().cmp(&right.2.proxy.is_some()))
+            });
+            let upstreams: Vec<ResolvedUpstream> = resolved
+                .into_iter()
+                .enumerate()
+                .map(|(index, (_, _, mut upstream))| {
+                    upstream.index = index;
+                    upstream
+                })
+                .collect();
+            if !upstreams.is_empty() {
+                out.insert(key, upstreams);
+            }
+        }
+        out
+    }
     Snapshot {
-        by_kind,
+        by_kind: finish_groups(grouped),
+        by_host: finish_groups(grouped_hosts),
         hosts: raw.hosts,
     }
 }
@@ -782,12 +810,36 @@ mod tests {
             .is_empty());
     }
 
+    #[tokio::test]
+    async fn derived_hosts_keep_only_replicas_claiming_that_name() {
+        let catalog = json!({
+            "schema_version": 1,
+            "observations": [
+                observation(
+                    "theseus", "mycelium-application-owner-lease", "local", "local", 100,
+                    json!(["theseus.myc"]), json!(["http://127.0.0.1:7920"]),
+                ),
+                observation(
+                    "other", "mycelium-application-owner-lease", "local", "local", 100,
+                    json!(["other.myc"]), json!(["http://127.0.0.1:8799"]),
+                )
+            ]
+        });
+        let raw = parse_catalog_raw("local", &catalog, 50).unwrap();
+        let snapshot = resolve_catalog(raw, None).await;
+        assert_eq!(snapshot.by_host["theseus.myc"].len(), 1);
+        assert_eq!(snapshot.by_host["theseus.myc"][0].addr.port(), 7920);
+        assert_eq!(snapshot.by_host["other.myc"][0].addr.port(), 8799);
+        assert_eq!(snapshot.by_kind["mcp"].len(), 2);
+    }
+
     #[test]
     fn socks_target_is_only_for_remote_hostname_candidates() {
         let remote_host = Candidate {
             local: false,
             endpoint: "http://batty.myc:4040".into(),
             label: Some("batty".into()),
+            names: vec!["ai.myc".into()],
             address: CandidateAddress::Host("batty.myc".into()),
             port: 4040,
             use_tls: false,
