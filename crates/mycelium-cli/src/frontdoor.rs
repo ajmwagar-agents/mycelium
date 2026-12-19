@@ -258,7 +258,7 @@ fn listen_addr(value: &str) -> Result<SocketAddr, String> {
 
 /// The installed service definition is the single source of truth for the
 /// frontdoor address, so reinstall/status keep using a custom `--listen`.
-fn installed_listen() -> Option<SocketAddr> {
+pub(crate) fn installed_listen() -> Option<SocketAddr> {
     let names = match platform().ok()? {
         Platform::Macos => [FRONTDOOR_LABEL, LEGACY_FRONTDOOR_LABEL],
         Platform::Linux => [FRONTDOOR_UNIT, LEGACY_FRONTDOOR_UNIT],

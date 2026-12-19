@@ -82,9 +82,10 @@ mycelium palisade uninstall --write
 
 The install keeps generated certificate material and existing config by
 default. `--force-config` backs up and regenerates `config.toml` using the
-current certificate paths and service proxy. Configuration reload is SIGHUP
-or the Palisade admin endpoints; the local admin listener is loopback and
-mutation/raw-config endpoints stay disabled in the generated config.
+current certificate paths and service proxy. Configuration reload is SIGHUP. The generated
+config disables the Palisade admin listener so it cannot collide with an
+existing 127.0.0.1:9443 service; enable it explicitly if a rollout controller
+needs `/config/revision`.
 
 ## Rollback
 
