@@ -277,6 +277,7 @@ usage:
   mycelium update apply [--channel CHANNEL] [--path INSTALLED-BINARY] --write
   mycelium update fetch [--channel CHANNEL] [--source URL] --write
   mycelium update policy status [--json]
+  mycelium update policy set POLICY.soil|DIR --write
   mycelium update policy enable [--channel CHANNEL] [--minimum-age 15m] [--rollout-window 30m] [--retry-backoff 1h] --write
   mycelium update policy disable --write
   mycelium fleet status [--site SITE] [--platform linux|darwin] [--json]
@@ -3526,24 +3527,46 @@ async fn update(args: &[String]) -> Result<Vec<String>, ClientError> {
 fn update_policy_command(args: &[String]) -> Result<Vec<String>, ClientError> {
     let action = args.first().map(String::as_str).unwrap_or("status");
     if action == "status" {
-        let policy = myceliumd::read_update_policy();
+        let (policy, source) =
+            myceliumd::load_update_policy().map_err(|error| err_usage(&error))?;
         if args.iter().any(|argument| argument == "--json") {
-            return Ok(vec![
-                serde_json::to_string(&policy).map_err(|error| err_usage(&error.to_string()))?
-            ]);
+            return Ok(vec![serde_json::json!({
+                "policy": policy,
+                "source": source.describe(),
+            })
+            .to_string()]);
         }
-        return Ok(vec![format!(
-            "automatic updates: {} channel={} minimum_age={}s rollout_window={}s retry_backoff={}s",
-            if policy.enabled {
-                "enabled"
-            } else {
-                "disabled"
-            },
+        let mut lines = vec![format!(
+            "automatic updates: {} channel={} minimum_age={}s rollout_window={}s retry_backoff={}s max_unavailable={} evidence_max_age={}s rollback_on_failure={} source={}",
+            if policy.enabled { "enabled" } else { "disabled" },
             policy.channel,
             policy.minimum_age_secs,
             policy.rollout_window_secs,
-            policy.retry_backoff_secs
-        )]);
+            policy.retry_backoff_secs,
+            policy.max_unavailable,
+            policy.evidence_max_age_secs,
+            policy.rollback_on_failure,
+            source.describe(),
+        )];
+        for wave in &policy.waves {
+            lines.push(format!(
+                "  wave {} site={} soak={}s nodes={} exclude={}",
+                wave.name,
+                wave.site,
+                wave.soak_secs,
+                if wave.nodes.is_empty() {
+                    "*".to_owned()
+                } else {
+                    wave.nodes.join(",")
+                },
+                if wave.exclude.is_empty() {
+                    "-".to_owned()
+                } else {
+                    wave.exclude.join(",")
+                },
+            ));
+        }
+        return Ok(lines);
     }
     if !args.iter().any(|argument| argument == "--write") {
         return Err(ClientError::Rpc {
@@ -3551,7 +3574,31 @@ fn update_policy_command(args: &[String]) -> Result<Vec<String>, ClientError> {
             kind: "writes_not_permitted".into(),
         });
     }
-    let mut policy = myceliumd::read_update_policy();
+    if action == "set" {
+        let source = args
+            .iter()
+            .skip(1)
+            .find(|argument| !argument.starts_with("--"))
+            .ok_or_else(|| {
+                err_usage("update policy set needs POLICY.soil or a config image directory")
+            })?;
+        let policy = myceliumd::install_update_policy_image(std::path::Path::new(source))
+            .map_err(|error| err_usage(&error))?;
+        if policy.enabled {
+            install_update_scheduler()?;
+        }
+        return Ok(vec![format!(
+            "installed Soil update policy image from {source}: channel={} waves={}",
+            policy.channel,
+            policy.waves.len()
+        )]);
+    }
+    if std::fs::symlink_metadata(myceliumd::update_policy_image_dir()).is_ok() {
+        return Err(err_usage(
+            "update policy is managed by a Soil config image; edit the .soil image and run `mycelium update policy set PATH --write`",
+        ));
+    }
+    let (mut policy, _) = myceliumd::load_update_policy().map_err(|error| err_usage(&error))?;
     match action {
         "enable" => {
             myceliumd::software_apt::require_native_executable(
@@ -3604,6 +3651,72 @@ fn update_policy_command(args: &[String]) -> Result<Vec<String>, ClientError> {
     )])
 }
 
+fn rollout_nodes(
+    local: &serde_json::Value,
+    peers: &serde_json::Value,
+    state: &myceliumd::UpdateState,
+    running: &myceliumd::updates::RunningRelease,
+    now: u64,
+) -> Vec<myceliumd::update_policy::RolloutNode> {
+    let mut nodes = Vec::new();
+    let hello = &local["hello"];
+    let local_id = hello["node_id"].as_str().unwrap_or_default().to_owned();
+    if !local_id.is_empty() {
+        let activation_state = if state.activation_state.is_empty() {
+            if running.digest_matches {
+                "active".to_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            state.activation_state.clone()
+        };
+        nodes.push(myceliumd::update_policy::RolloutNode {
+            node_id: local_id.clone(),
+            hostname: hello["hostname"].as_str().unwrap_or_default().to_owned(),
+            site: hello["site"].as_str().unwrap_or_default().to_owned(),
+            installed_digest: running.digest.clone(),
+            activation_state: Some(activation_state).filter(|value| !value.is_empty()),
+            activated_at: state.activated_at,
+            last_seen: now,
+        });
+    }
+    for peer in peers.as_array().into_iter().flatten() {
+        let hello = &peer["hello"];
+        let node_id = hello["node_id"].as_str().unwrap_or_default().to_owned();
+        if node_id.is_empty() || node_id == local_id {
+            continue;
+        }
+        let metrics = &peer["health"]["platform_metrics"];
+        nodes.push(myceliumd::update_policy::RolloutNode {
+            node_id,
+            hostname: hello["hostname"].as_str().unwrap_or_default().to_owned(),
+            site: hello["site"].as_str().unwrap_or_default().to_owned(),
+            installed_digest: metrics["mycelium_update.installed_digest"]
+                .as_str()
+                .map(str::to_owned),
+            activation_state: metrics["mycelium_update.activation_state"]
+                .as_str()
+                .map(str::to_owned),
+            activated_at: metrics["mycelium_update.activated_at"]
+                .as_str()
+                .and_then(|value| value.parse().ok()),
+            last_seen: peer["last_seen"].as_u64().unwrap_or(0),
+        });
+    }
+    nodes
+}
+
+fn rollout_gate_label(gate: &myceliumd::update_policy::RolloutGate) -> &'static str {
+    match gate {
+        myceliumd::update_policy::RolloutGate::Disabled => "disabled",
+        myceliumd::update_policy::RolloutGate::Ready { .. } => "ready",
+        myceliumd::update_policy::RolloutGate::NotTarget { .. } => "not-target",
+        myceliumd::update_policy::RolloutGate::Waiting { .. } => "waiting",
+        myceliumd::update_policy::RolloutGate::Halted { .. } => "halted",
+    }
+}
+
 async fn update_auto_run() -> Result<Vec<String>, ClientError> {
     // A development binary is not a release-channel downgrade target. The
     // timer still runs, but it must not replace the build under test.
@@ -3614,7 +3727,8 @@ async fn update_auto_run() -> Result<Vec<String>, ClientError> {
         &std::env::current_exe().map_err(ClientError::Io)?,
     )
     .map_err(|error| err_usage(&error.to_string()))?;
-    let policy = myceliumd::read_update_policy();
+    let (policy, policy_source) =
+        myceliumd::load_update_policy().map_err(|error| err_usage(&error))?;
     policy.validate().map_err(|error| err_usage(&error))?;
     if !policy.enabled {
         return Ok(vec!["automatic updates disabled".into()]);
@@ -3669,6 +3783,31 @@ async fn update_auto_run() -> Result<Vec<String>, ClientError> {
         // the signed release is being installed over it, then continue.
         Ok(Some(note)) => eprintln!("mycelium: {note}"),
         Ok(None) => {}
+    }
+    if !policy.waves.is_empty() {
+        let local = client
+            .call(&Request::NodeObserve)
+            .await
+            .map_err(|error| err_usage(&format!("rollout node observation: {error}")))?;
+        let peers = client.call(&Request::PeerList).await?;
+        let nodes = rollout_nodes(&local, &peers, &state, &running, now);
+        let local_id = local["hello"]["node_id"].as_str().unwrap_or_default();
+        let gate = myceliumd::update_policy::evaluate_rollout(
+            &policy,
+            &nodes,
+            local_id,
+            &release.artifact_digest,
+            now,
+        );
+        if !gate.ready() {
+            return Ok(vec![format!(
+                "release {} rollout {} ({}): {}",
+                release.version,
+                rollout_gate_label(&gate),
+                policy_source.describe(),
+                gate.reason()
+            )]);
+        }
     }
     if state.staged_digest.as_deref() != Some(&release.artifact_digest) {
         state.staged_digest = Some(release.artifact_digest.clone());
@@ -3963,6 +4102,8 @@ fn fleet_update_rows(
                 "verdict": verdict,
                 "needs_update": needs_update,
                 "activation_state": metrics["mycelium_update.activation_state"],
+                "activated_at": metrics["mycelium_update.activated_at"],
+                "staged_since": metrics["mycelium_update.staged_since"],
                 "last_error": metrics["mycelium_update.last_error"],
             })
         })

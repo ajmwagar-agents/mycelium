@@ -1,0 +1,37 @@
+; Mycelium OTA rollout policy, stored as a declarative Soil config image.
+; This file is parsed as data (never evaluated) from
+; $MYCELIUM_HOME/update-policy/*.soil, or MYCELIUM_UPDATE_POLICY_IMAGE_DIR.
+(update-policy
+  (:schema 1)
+  (:enabled true)
+  (:channel "canary")
+
+  ; Stage age before any wave may activate, and per-node jitter inside a wave.
+  (:minimum-age "15m")
+  (:rollout-window "30m")
+  (:retry-backoff "1h")
+
+  ; Foundation rollout policy: one node unavailable at a time. Evidence older
+  ; than this is treated as stale and blocks promotion until refresh.
+  (:max-unavailable 1)
+  (:evidence-max-age "10m")
+  (:rollback-on-failure true)
+
+  ; Waves are promoted serially in this order. Later waves wait until every
+  ; node in earlier waves is active on the same signed candidate and its soak
+  ; interval has elapsed. `pris` is the protected recovery anchor.
+  (:wave
+    (:name "fpl")
+    (:site "fpl")
+    (:exclude ("pris"))
+    (:soak "1h"))
+
+  (:wave
+    (:name "wagar-house")
+    (:site "wagar-house")
+    (:soak "1h"))
+
+  (:wave
+    (:name "boat")
+    (:site "boat")
+    (:soak "30m")))

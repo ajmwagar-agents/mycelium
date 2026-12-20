@@ -203,11 +203,51 @@ pub fn update_policy_path() -> PathBuf {
     home_dir().join("update-policy.json")
 }
 
+/// Declarative Soil config image directory for OTA rollout policy. The
+/// directory is authoritative when present; legacy `update-policy.json` is
+/// still read when no image exists.
+pub fn update_policy_image_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("MYCELIUM_UPDATE_POLICY_IMAGE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    home_dir().join("update-policy")
+}
+
+pub fn load_update_policy(
+) -> Result<(update_policy::UpdatePolicy, update_policy::PolicySource), String> {
+    let image = update_policy_image_dir();
+    if std::fs::symlink_metadata(&image).is_ok() {
+        let policy = update_policy::load_image_dir(&image)?;
+        return Ok((policy, update_policy::PolicySource::ConfigImage(image)));
+    }
+    let legacy = update_policy_path();
+    if std::fs::symlink_metadata(&legacy).is_ok() {
+        let bytes =
+            std::fs::read(&legacy).map_err(|error| format!("{}: {error}", legacy.display()))?;
+        let policy: update_policy::UpdatePolicy = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{}: {error}", legacy.display()))?;
+        policy.validate()?;
+        return Ok((policy, update_policy::PolicySource::LegacyJson(legacy)));
+    }
+    Ok((
+        update_policy::UpdatePolicy::default(),
+        update_policy::PolicySource::Default,
+    ))
+}
+
 pub fn read_update_policy() -> update_policy::UpdatePolicy {
-    std::fs::read(update_policy_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    load_update_policy()
+        .map(|(policy, _)| policy)
         .unwrap_or_default()
+}
+
+pub fn install_update_policy_image(
+    source: &std::path::Path,
+) -> Result<update_policy::UpdatePolicy, String> {
+    let destination = update_policy_image_dir();
+    update_policy::install_image(source, &destination)
 }
 
 pub fn write_update_policy(policy: &update_policy::UpdatePolicy) -> std::io::Result<()> {

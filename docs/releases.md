@@ -19,9 +19,10 @@ updates systemd/launchd, verifies that the daemon answering the control socket
 is executing the new signed digest, and records `UpdateState`. A failed
 activation restores all previous binaries and restarts the previous daemon
 before reporting failure; `--path` explicitly narrows activation to one binary.
-- `mycelium update policy` can enable a channel-aware automatic rollout with a
-minimum age, rollout window, and retry backoff; `update auto-run` is the
-periodic entry point.
+- `mycelium update policy` reads a declarative Soil config image (a directory
+of `*.soil` files, default `$MYCELIUM_HOME/update-policy`, overridable with
+`MYCELIUM_UPDATE_POLICY_IMAGE_DIR`) or the legacy `update-policy.json`; `update
+auto-run` is the periodic entry point. Invalid config images fail closed.
 - `mycelium update status --fleet` projects the gossiped
 `mycelium_update.*` health metrics. Each peer row now includes `latest_version`
 and `needs_update`, resolved against that peer's recorded target and channel.
@@ -32,6 +33,54 @@ latest manifest's signature is invalid.
 
 Version selection is semantic-version based. Earlier code compared version
 strings, so `0.2.14` sorted below `0.2.4`.
+
+### Declarative Soil update policy
+
+The real rollout policy is a declarative Soil config image, not a hand-written
+JSON blob. A config image is a directory of regular `*.soil` files parsed as
+data (never evaluated) with the single form `(update-policy ...)`; putting the
+same form in one file is also accepted. See
+[`docs/examples/update-policy.soil`](examples/update-policy.soil) for the
+fleet policy.
+
+```soil
+(update-policy
+  (:schema 1)
+  (:enabled true)
+  (:channel "canary")
+  (:minimum-age "15m")
+  (:rollout-window "30m")
+  (:retry-backoff "1h")
+  (:max-unavailable 1)
+  (:evidence-max-age "10m")
+  (:rollback-on-failure true)
+  (:wave (:name "fpl") (:site "fpl") (:exclude ("pris")) (:soak "1h"))
+  (:wave (:name "wagar-house") (:site "wagar-house") (:soak "1h")))
+```
+
+Install or replace the host's policy image:
+
+```sh
+mycelium update policy set docs/examples/update-policy.soil --write
+mycelium update policy status --json
+```
+
+Policy rules:
+
+- Waves are ordered and promoted serially. A later wave waits until every node
+  in earlier waves reports fresh evidence (`last_seen` within
+  `evidence-max-age`), is `active` on the exact signed candidate digest, and
+  has completed that wave's `soak`.
+- Within a wave, nodes are serialized by node id with `max-unavailable = 1`; a
+  node waits for earlier-ranked nodes and will not overlap another activating
+  node.
+- `exclude` protects the recovery anchor (for example `pris` in the `fpl`
+  wave). Unknown sites are `not-target`, not silently matched.
+- Missing/stale evidence or a peer reporting failed activation halts the gate.
+  `rollback-on-failure` must stay enabled for an automatic policy.
+- The legacy `update-policy.json` remains readable when no config image exists;
+  a config image takes precedence, and `enable`/`disable` refuse to overwrite
+  one.
 
 ### What automatic updates refuse
 
@@ -186,8 +235,9 @@ publishing its manifest. `mycelium doctor` surfaces this on macOS with
 
 - Peers do not gossip their update channel yet; the fleet view uses the local
   channel.
-- Rollout cohorts, staged rollback, and per-target fleet policy are not
-  implemented.
+- Policy gates serialize zones and nodes and wait for prior wave evidence, but
+  cross-host rollout leases and signed per-wave receipts are still needed for a
+  fully autonomous fleet-wide controller.
 - A binary built outside the signed release path has no matching digest, so
   doctor reports its release as `unrecorded` rather than guessing.
 - `--publish` now requires `--signing-key`, so a release cannot be published

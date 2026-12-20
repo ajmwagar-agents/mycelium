@@ -615,7 +615,18 @@ async fn update_check(checks: &mut Vec<Value>, client: &mut Client) {
     let running = myceliumd::updates::running_release(&releases);
     let (installed, source, digest_matches) =
         (running.version, running.source, running.digest_matches);
-    let policy = myceliumd::read_update_policy();
+    let policy = match myceliumd::load_update_policy() {
+        Ok((policy, _)) => policy,
+        Err(error) => {
+            add(
+                checks,
+                "update policy",
+                "fail",
+                format!("update policy config image is invalid: {error}"),
+            );
+            return;
+        }
+    };
     let (status, detail) = if !digest_matches {
         match installed.as_deref() {
             Some(version) => (

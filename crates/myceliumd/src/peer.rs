@@ -3213,6 +3213,16 @@ fn add_update_health(health: &mut HostHealth) {
             .platform_metrics
             .insert("mycelium_update.last_error".into(), value);
     }
+    if let Some(value) = state.activated_at {
+        health
+            .platform_metrics
+            .insert("mycelium_update.activated_at".into(), value.to_string());
+    }
+    if let Some(value) = state.staged_since {
+        health
+            .platform_metrics
+            .insert("mycelium_update.staged_since".into(), value.to_string());
+    }
 }
 
 #[cfg(target_os = "linux")]
