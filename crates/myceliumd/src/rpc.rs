@@ -2158,6 +2158,9 @@ impl Daemon {
                 version,
                 channel,
                 target,
+                fleet_id,
+                membership,
+                sequence,
                 write,
                 dry_run,
             } => {
@@ -2169,6 +2172,9 @@ impl Daemon {
                         "version": version,
                         "channel": channel,
                         "target": target,
+                        "fleet_id": fleet_id,
+                        "membership": membership,
+                        "sequence": sequence,
                     }))
                     .map_err(json_err);
                 }
@@ -2177,17 +2183,35 @@ impl Daemon {
                         "release publication requires --write".into(),
                     ));
                 }
-                let release = self
-                    .mesh
-                    .publish_artifact(
-                        std::path::Path::new(&binary),
-                        std::path::Path::new(&signing_key),
-                        version,
-                        channel,
-                        target,
-                    )
-                    .await
-                    .map_err(|error| MyceliumError::Validation(error.to_string()))?;
+                let release = if let Some(membership) = membership {
+                    let fleet_id = fleet_id.ok_or_else(|| {
+                        MyceliumError::Validation("fleet announcement requires --fleet-id".into())
+                    })?;
+                    self.mesh
+                        .publish_artifact_with_announcement(
+                            std::path::Path::new(&binary),
+                            std::path::Path::new(&signing_key),
+                            version,
+                            channel,
+                            target,
+                            fleet_id,
+                            std::path::Path::new(&membership),
+                            sequence,
+                        )
+                        .await
+                        .map_err(|error| MyceliumError::Validation(error.to_string()))?
+                } else {
+                    self.mesh
+                        .publish_artifact(
+                            std::path::Path::new(&binary),
+                            std::path::Path::new(&signing_key),
+                            version,
+                            channel,
+                            target,
+                        )
+                        .await
+                        .map_err(|error| MyceliumError::Validation(error.to_string()))?
+                };
                 to_value(release).map_err(json_err)
             }
             Request::ReleasePublishSet {

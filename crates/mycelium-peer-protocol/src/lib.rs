@@ -201,6 +201,7 @@ pub enum PeerEvent {
     Health(HostHealth),
     Topology(TopologySnapshot),
     Release(ReleaseManifest),
+    UpdateAnnouncement(UpdateAnnouncement),
     Package(PackageManifest),
     Authority(AuthorityRecord),
     Endpoint(PeerEndpointObservation),
@@ -227,6 +228,7 @@ enum KnownPeerEvent {
     Health(HostHealth),
     Topology(TopologySnapshot),
     Release(ReleaseManifest),
+    UpdateAnnouncement(UpdateAnnouncement),
     Package(PackageManifest),
     Authority(AuthorityRecord),
     Endpoint(PeerEndpointObservation),
@@ -256,6 +258,7 @@ impl<'de> Deserialize<'de> for PeerEvent {
                     | "health"
                     | "topology"
                     | "release"
+                    | "update_announcement"
                     | "package"
                     | "authority"
                     | "endpoint"
@@ -282,6 +285,7 @@ impl<'de> Deserialize<'de> for PeerEvent {
             KnownPeerEvent::Health(value) => Self::Health(value),
             KnownPeerEvent::Topology(value) => Self::Topology(value),
             KnownPeerEvent::Release(value) => Self::Release(value),
+            KnownPeerEvent::UpdateAnnouncement(value) => Self::UpdateAnnouncement(value),
             KnownPeerEvent::Package(value) => Self::Package(value),
             KnownPeerEvent::Authority(value) => Self::Authority(value),
             KnownPeerEvent::Endpoint(value) => Self::Endpoint(value),
@@ -944,6 +948,212 @@ impl ReleaseManifest {
     }
 }
 
+/// A signed update announcement carried by existing peer gossip.
+///
+/// This is additive next to `Release`. Old peers discard the unknown event;
+/// new peers verify both the existing release signature and this announcement
+/// signature, then expose the same `ReleaseManifest` to the existing updater.
+/// The announcement binds the exact artifact SHA-256, BLAKE3 digest, CIDv1 and
+/// fleet without introducing another trust root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAnnouncement {
+    pub protocol_version: u16,
+    pub fleet_id: String,
+    /// Monotonic per `(fleet, channel, target, signer)`. A later sequence may
+    /// intentionally name a lower version (an authorized rollback); automatic
+    /// activation still refuses downgrades until that policy is enabled.
+    pub sequence: u64,
+    /// Signed authority proving the announcing gossip key belongs to the farm.
+    pub fleet_membership: crate::identity::IdentityRecord,
+    pub release: ReleaseManifest,
+    /// Canonical VFS content identity for the artifact: `blake3:<hex>`.
+    pub artifact_blake3: String,
+    /// CIDv1 raw BLAKE3 (`bafkr4i…`), the VFS/IPFS spelling of the same bytes.
+    pub artifact_cid: String,
+    pub signer: String,
+    pub signature: String,
+}
+
+#[derive(Serialize)]
+struct UnsignedUpdateAnnouncement<'a> {
+    protocol_version: u16,
+    fleet_id: &'a str,
+    sequence: u64,
+    fleet_membership: &'a crate::identity::IdentityRecord,
+    release: &'a ReleaseManifest,
+    artifact_blake3: &'a str,
+    artifact_cid: &'a str,
+    signer: &'a str,
+}
+
+fn cid_v1_raw_blake3_digest(digest: &[u8; 32]) -> String {
+    let mut cid = vec![0x01, 0x55, 0x1e, 0x20];
+    cid.extend_from_slice(digest);
+    format!(
+        "ipfs://b{}",
+        data_encoding::BASE32_NOPAD
+            .encode(&cid)
+            .to_ascii_lowercase()
+    )
+}
+
+fn cid_v1_raw_blake3(bytes: &[u8]) -> String {
+    cid_v1_raw_blake3_digest(blake3::hash(bytes).as_bytes())
+}
+
+impl UpdateAnnouncement {
+    pub fn sign(
+        key: &SigningKey,
+        fleet_id: String,
+        sequence: u64,
+        fleet_membership: crate::identity::IdentityRecord,
+        release: ReleaseManifest,
+        artifact: &[u8],
+    ) -> Result<Self, serde_json::Error> {
+        let signer = encode_hex(key.verifying_key().as_bytes());
+        let artifact_blake3 = format!("blake3:{}", blake3::hash(artifact).to_hex());
+        let artifact_cid = cid_v1_raw_blake3(artifact);
+        let mut announcement = Self {
+            protocol_version: PROTOCOL_VERSION,
+            fleet_id,
+            sequence,
+            fleet_membership,
+            release,
+            artifact_blake3,
+            artifact_cid,
+            signer,
+            signature: String::new(),
+        };
+        announcement.verify_metadata().map_err(|error| {
+            serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })?;
+        let bytes = announcement.signable()?;
+        announcement.signature = encode_hex(&key.sign(&bytes).to_bytes());
+        Ok(announcement)
+    }
+
+    fn signable(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&UnsignedUpdateAnnouncement {
+            protocol_version: self.protocol_version,
+            fleet_id: &self.fleet_id,
+            sequence: self.sequence,
+            fleet_membership: &self.fleet_membership,
+            release: &self.release,
+            artifact_blake3: &self.artifact_blake3,
+            artifact_cid: &self.artifact_cid,
+            signer: &self.signer,
+        })
+    }
+
+    fn verify_metadata(&self) -> Result<(), String> {
+        // The release is the existing authority for version/channel/target and
+        // the artifact SHA-256; this announcement may not replace it.
+        let membership = &self.fleet_membership;
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err("unsupported update announcement protocol".into());
+        }
+        if self.fleet_id.is_empty() {
+            return Err("update announcement fleet is empty".into());
+        }
+        if self.sequence == 0 {
+            return Err("update announcement sequence must be positive".into());
+        }
+        if membership.fleet_id != self.fleet_id {
+            return Err("membership and announcement fleets differ".into());
+        }
+        if !matches!(
+            &membership.statement,
+            crate::identity::IdentityStatement::Membership { .. }
+        ) {
+            return Err("update announcement membership is not a membership".into());
+        }
+        membership
+            .verify_signature()
+            .map_err(|error| format!("update announcement membership: {error}"))?;
+        self.release
+            .verify()
+            .map_err(|error| format!("update announcement release: {error}"))?;
+        if self.release.signer != self.signer {
+            return Err("announcement signer differs from release signer".into());
+        }
+        if self.release.artifact_digest.len() != 64 {
+            return Err("release artifact digest is not SHA-256 hex".into());
+        }
+        let digest_hex = self
+            .artifact_blake3
+            .strip_prefix("blake3:")
+            .ok_or("artifact content id is not blake3:<hex>")?;
+        let digest = decode_array::<32>(digest_hex)
+            .map_err(|_| "artifact content id is not 32-byte BLAKE3 hex")?;
+        if digest_hex != encode_hex(&digest) {
+            return Err("artifact content id is not canonical lowercase hex".into());
+        }
+        if self.artifact_cid != cid_v1_raw_blake3_digest(&digest) {
+            return Err("artifact CID does not match the BLAKE3 content id".into());
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        self.verify_metadata()?;
+        let key = VerifyingKey::from_bytes(&decode_array::<32>(&self.signer)?)
+            .map_err(|error| error.to_string())?;
+        let signature = Signature::from_bytes(&decode_array::<64>(&self.signature)?);
+        key.verify(&self.signable().map_err(|e| e.to_string())?, &signature)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn verify_for_fleet(&self, trusted_fleet: &str) -> Result<(), String> {
+        self.verify()?;
+        if self.fleet_id != trusted_fleet {
+            return Err("update announcement belongs to another fleet".into());
+        }
+        Ok(())
+    }
+
+    /// Bind the announcement to the actual gossip signing key and the signed
+    /// fleet membership issuer set. `fleet_id` in the announcement is not
+    /// trusted by itself.
+    pub fn verify_for_peer_fleet(
+        &self,
+        peer_id: &str,
+        trusted_fleet: &str,
+        membership_issuers: &BTreeSet<String>,
+        revocations: &[crate::identity::IdentityRecord],
+        minimum_membership_generation: u64,
+        now: u64,
+    ) -> Result<(), String> {
+        self.verify()?;
+        if self.fleet_id != trusted_fleet {
+            return Err("update announcement belongs to another fleet".into());
+        }
+        crate::identity::verify_gossip_membership(
+            &self.fleet_membership,
+            peer_id,
+            &crate::identity::GossipFleetTrust {
+                fleet_id: trusted_fleet,
+                membership_issuers,
+                revocations,
+                minimum_membership_generation,
+                now,
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn verify_artifact(&self, artifact: &[u8]) -> Result<(), String> {
+        if self.release.artifact_digest != sha256_hex(artifact)
+            || self.release.artifact_size != artifact.len() as u64
+            || self.artifact_blake3 != format!("blake3:{}", blake3::hash(artifact).to_hex())
+            || self.artifact_cid != cid_v1_raw_blake3(artifact)
+        {
+            return Err("update announcement artifact does not match digest/CID".into());
+        }
+        Ok(())
+    }
+}
+
 /// A signed, content-addressed executable distributed independently of the
 /// Mycelium daemon. Placement policy is intentionally not part of this
 /// manifest: publishers authorize bytes; each node's desired state decides
@@ -1496,6 +1706,88 @@ mod tests {
         release.verify().unwrap();
         release.artifact_size += 1;
         assert!(release.verify().is_err());
+    }
+
+    #[test]
+    fn update_announcement_binds_artifact_cid_blake3_fleet_and_peer() {
+        let authority = SigningKey::from_bytes(&[18; 32]);
+        let peer = SigningKey::from_bytes(&[19; 32]);
+        let key = SigningKey::from_bytes(&[21; 32]);
+        let membership = crate::identity::IdentityRecord::sign(
+            &authority,
+            "fpl".into(),
+            crate::identity::IdentityStatement::Membership {
+                credential_id: "membership".into(),
+                peer_id: encode_hex(peer.verifying_key().as_bytes()),
+                generation: 1,
+                not_before: 10,
+                not_after: 100,
+            },
+        )
+        .unwrap();
+        let release = ReleaseManifest::sign(
+            &key,
+            "1.2.3".into(),
+            "canary".into(),
+            "aarch64-apple-darwin".into(),
+            b"binary",
+        )
+        .unwrap();
+        let announcement =
+            UpdateAnnouncement::sign(&key, "fpl".into(), 7, membership, release, b"binary")
+                .unwrap();
+        announcement.verify().unwrap();
+        announcement.verify_for_fleet("fpl").unwrap();
+        announcement.verify_artifact(b"binary").unwrap();
+        assert!(announcement.artifact_blake3.starts_with("blake3:"));
+        assert!(announcement.artifact_cid.starts_with("ipfs://bafkr4i"));
+        assert!(announcement.verify_for_fleet("other").is_err());
+        assert!(announcement.verify_artifact(b"different").is_err());
+
+        let issuers = BTreeSet::from([encode_hex(authority.verifying_key().as_bytes())]);
+        let peer_id = encode_hex(peer.verifying_key().as_bytes());
+        announcement
+            .verify_for_peer_fleet(&peer_id, "fpl", &issuers, &[], 1, 50)
+            .unwrap();
+        assert!(announcement
+            .verify_for_peer_fleet(
+                &encode_hex(key.verifying_key().as_bytes()),
+                "fpl",
+                &issuers,
+                &[],
+                1,
+                50
+            )
+            .is_err());
+        assert!(announcement
+            .verify_for_peer_fleet(&peer_id, "other", &issuers, &[], 1, 50)
+            .is_err());
+        assert!(announcement
+            .verify_for_peer_fleet(&peer_id, "fpl", &BTreeSet::new(), &[], 1, 50)
+            .is_err());
+
+        let mut tampered = announcement.clone();
+        tampered.artifact_cid.push('x');
+        assert!(tampered.verify().is_err());
+
+        let other = SigningKey::from_bytes(&[20; 32]);
+        let foreign_release = ReleaseManifest::sign(
+            &other,
+            "1.2.3".into(),
+            "canary".into(),
+            "aarch64-apple-darwin".into(),
+            b"binary",
+        )
+        .unwrap();
+        assert!(UpdateAnnouncement::sign(
+            &key,
+            "fpl".into(),
+            7,
+            announcement.fleet_membership.clone(),
+            foreign_release,
+            b"binary"
+        )
+        .is_err());
     }
 
     #[test]
