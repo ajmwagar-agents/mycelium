@@ -987,16 +987,19 @@ struct UnsignedUpdateAnnouncement<'a> {
     signer: &'a str,
 }
 
-fn cid_v1_raw_blake3(bytes: &[u8]) -> String {
-    let digest = blake3::hash(bytes);
+fn cid_v1_raw_blake3_digest(digest: &[u8; 32]) -> String {
     let mut cid = vec![0x01, 0x55, 0x1e, 0x20];
-    cid.extend_from_slice(digest.as_bytes());
+    cid.extend_from_slice(digest);
     format!(
         "ipfs://b{}",
         data_encoding::BASE32_NOPAD
             .encode(&cid)
             .to_ascii_lowercase()
     )
+}
+
+fn cid_v1_raw_blake3(bytes: &[u8]) -> String {
+    cid_v1_raw_blake3_digest(blake3::hash(bytes).as_bytes())
 }
 
 impl UpdateAnnouncement {
@@ -1077,11 +1080,17 @@ impl UpdateAnnouncement {
         if self.release.artifact_digest.len() != 64 {
             return Err("release artifact digest is not SHA-256 hex".into());
         }
-        if !self.artifact_blake3.starts_with("blake3:") {
-            return Err("artifact content id is not blake3:<hex>".into());
+        let digest_hex = self
+            .artifact_blake3
+            .strip_prefix("blake3:")
+            .ok_or("artifact content id is not blake3:<hex>")?;
+        let digest = decode_array::<32>(digest_hex)
+            .map_err(|_| "artifact content id is not 32-byte BLAKE3 hex")?;
+        if digest_hex != encode_hex(&digest) {
+            return Err("artifact content id is not canonical lowercase hex".into());
         }
-        if !self.artifact_cid.starts_with("ipfs://bafkr4i") {
-            return Err("artifact CID is not CIDv1 raw BLAKE3".into());
+        if self.artifact_cid != cid_v1_raw_blake3_digest(&digest) {
+            return Err("artifact CID does not match the BLAKE3 content id".into());
         }
         Ok(())
     }

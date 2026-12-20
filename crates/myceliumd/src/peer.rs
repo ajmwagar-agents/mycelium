@@ -531,6 +531,42 @@ impl Mesh {
         views.into_values().collect()
     }
 
+    pub async fn authorized_update_announcements(
+        &self,
+    ) -> Vec<mycelium_peer_protocol::UpdateAnnouncement> {
+        let observations = self.observations.lock().await;
+        let records = authority_records_from(&observations);
+        let resolver = crate::authority::AuthorityResolver::new(
+            &self.authority_roots,
+            &self.trusted_access_keys,
+            &self.trusted_release_keys,
+            records.iter(),
+            now(),
+        );
+        observations
+            .values()
+            .filter_map(|envelope| match &envelope.event {
+                PeerEvent::UpdateAnnouncement(announcement)
+                    if self.fleet_id.as_deref().is_some_and(|fleet| {
+                        announcement
+                            .verify_for_peer_fleet(
+                                &envelope.origin,
+                                fleet,
+                                &self.authority_roots,
+                                &[],
+                                self.minimum_fleet_membership_generation,
+                                now(),
+                            )
+                            .is_ok()
+                    }) && resolver.release(&announcement.signer).authorized =>
+                {
+                    Some(announcement.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub async fn releases(&self) -> Vec<ReleaseManifest> {
         let observations = self.observations.lock().await;
         let records = authority_records_from(&observations);
@@ -1819,6 +1855,7 @@ impl Mesh {
                                 complete,
                                 &self.releases().await,
                                 &self.packages().await,
+                                &self.authorized_update_announcements().await,
                             )?;
                             if !complete {
                                 if let Some(request) = self.next_artifact_request().await? {
@@ -2892,6 +2929,7 @@ fn accept_artifact_chunk(
     complete: bool,
     releases: &[ReleaseManifest],
     packages: &[PackageManifest],
+    announcements: &[mycelium_peer_protocol::UpdateAnnouncement],
 ) -> Result<(), AnyError> {
     let signed_bounds = releases
         .iter()
@@ -2925,7 +2963,16 @@ fn accept_artifact_chunk(
     if complete {
         let bytes = std::fs::read(&partial)?;
         if bytes.len() as u64 != signed_bounds || sha256_hex(&bytes) != digest {
+            let _ = std::fs::remove_file(&partial);
             return Err("completed artifact does not match signed size and digest".into());
+        }
+        for announcement in announcements
+            .iter()
+            .filter(|announcement| announcement.release.artifact_digest == digest)
+        {
+            announcement
+                .verify_artifact(&bytes)
+                .map_err(|error| format!("completed artifact CID/BLAKE3 mismatch: {error}"))?;
         }
         std::fs::rename(partial, artifact_path(digest)?)?;
     }
