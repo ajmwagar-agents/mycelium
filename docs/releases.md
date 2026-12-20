@@ -12,9 +12,13 @@ before activation.
 - `mycelium update status` resolves the newest signed release for the local
 target and configured channel (`MYCELIUM_UPDATE_CHANNEL`, `canary` by default)
 and shows whether its artifact is cached.
-- `mycelium update apply --write` verifies size and digest, writes the binary
-atomically, runs `_self-check`, updates systemd/launchd, and records
-`UpdateState`.
+- `mycelium update apply --write` verifies size and digest, stages the binary,
+runs `_self-check`, updates every installed native copy (the managed daemon
+binary in `$MYCELIUM_HOME/bin/mycelium` plus the CLI copy when distinct),
+updates systemd/launchd, verifies that the daemon answering the control socket
+is executing the new signed digest, and records `UpdateState`. A failed
+activation restores all previous binaries and restarts the previous daemon
+before reporting failure; `--path` explicitly narrows activation to one binary.
 - `mycelium update policy` can enable a channel-aware automatic rollout with a
 minimum age, rollout window, and retry backoff; `update auto-run` is the
 periodic entry point.

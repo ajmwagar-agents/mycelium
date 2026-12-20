@@ -524,6 +524,20 @@ impl ServiceBinding {
     }
 }
 
+/// Resolve the executable currently mapped by an OS process. Used by the
+/// updater to prove the new daemon, not merely a surviving old one, is serving
+/// the control socket after activation.
+pub fn process_executable(pid: u32) -> Result<PathBuf, Error> {
+    pid_executable(&pid.to_string())
+}
+
+pub fn process_executable_digest(pid: u32) -> Result<String, Error> {
+    let executable = process_executable(pid)?;
+    Ok(mycelium_peer_protocol::sha256_hex(&std::fs::read(
+        executable,
+    )?))
+}
+
 fn pid_executable(pid: &str) -> Result<PathBuf, Error> {
     #[cfg(target_os = "macos")]
     {

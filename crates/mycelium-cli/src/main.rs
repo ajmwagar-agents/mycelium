@@ -3337,6 +3337,8 @@ async fn update(args: &[String]) -> Result<Vec<String>, ClientError> {
             .await
             .map_err(|error| err_usage(&error));
     }
+    let mut apply_destinations = Vec::new();
+    let mut apply_daemon = None;
     if action == "apply" {
         let executable = std::env::current_exe().map_err(ClientError::Io)?;
         myceliumd::software_apt::require_native_executable(&executable)
@@ -3345,6 +3347,22 @@ async fn update(args: &[String]) -> Result<Vec<String>, ClientError> {
             myceliumd::software_apt::require_native_executable(std::path::Path::new(path))
                 .map_err(|error| err_usage(&error.to_string()))?;
         }
+        let home = myceliumd::home_dir();
+        let local_bin = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|home| home.join(".local/bin/mycelium"));
+        apply_destinations = update_destinations(
+            &home,
+            &executable,
+            flags.path.as_deref().map(std::path::Path::new),
+            local_bin.as_deref(),
+        );
+        let managed = home.join("bin/mycelium");
+        apply_daemon = Some(if flags.path.is_none() && managed.is_file() {
+            managed
+        } else {
+            apply_destinations.first().cloned().unwrap_or(executable)
+        });
     }
     let channel = flags.channel.unwrap_or_else(myceliumd::updates::channel);
     let targets = mycelium_peer_protocol::local_compatible_targets();
@@ -3439,26 +3457,37 @@ async fn update(args: &[String]) -> Result<Vec<String>, ClientError> {
             "release artifact failed final size/digest verification",
         ));
     }
-    let destination = match flags.path {
-        Some(path) => std::path::PathBuf::from(path),
-        None => std::env::current_exe().map_err(ClientError::Io)?,
-    };
-    let activation = activate_update(&mut client, &artifact, &destination).await;
-    let mut state = myceliumd::UpdateState {
-        release_version: Some(release.version.clone()),
-        release_digest: Some(release.artifact_digest.clone()),
-        release_target: Some(release.target.clone()),
-        activation_state: if activation.is_ok() {
-            "active"
-        } else {
-            "failed"
+    if apply_destinations.is_empty() {
+        return Err(err_usage("no installed Mycelium binary to activate"));
+    }
+    let daemon_binary =
+        apply_daemon.ok_or_else(|| err_usage("no Mycelium daemon binary selected"))?;
+    let previous_state = myceliumd::read_update_state();
+    let activation =
+        activate_update(&mut client, &artifact, &apply_destinations, &daemon_binary).await;
+    let now = unix_now();
+    let mut state = if activation.is_ok() {
+        myceliumd::UpdateState {
+            release_version: Some(release.version.clone()),
+            release_digest: Some(release.artifact_digest.clone()),
+            release_target: Some(release.target.clone()),
+            activation_state: "active".into(),
+            activated_at: Some(now),
+            last_error: None,
+            staged_digest: Some(release.artifact_digest.clone()),
+            staged_since: Some(now),
+            last_attempt_at: Some(now),
         }
-        .into(),
-        activated_at: activation.is_ok().then(unix_now),
-        last_error: activation.as_ref().err().map(ToString::to_string),
-        staged_digest: Some(release.artifact_digest.clone()),
-        staged_since: Some(unix_now()),
-        last_attempt_at: Some(unix_now()),
+    } else {
+        // A failed activation rolls the binaries back. Do not leave the
+        // candidate named as the active release just because it was staged.
+        let mut state = previous_state;
+        state.activation_state = "failed".into();
+        state.last_error = activation.as_ref().err().map(ToString::to_string);
+        state.staged_digest = Some(release.artifact_digest.clone());
+        state.staged_since = Some(now);
+        state.last_attempt_at = Some(now);
+        state
     };
     if let Err(error) = myceliumd::write_update_state(&state) {
         state.last_error = Some(format!("could not persist update state: {error}"));
@@ -4066,72 +4095,252 @@ fn build_update_report(
     }
 }
 
+fn update_destinations(
+    home: &std::path::Path,
+    current_exe: &std::path::Path,
+    explicit: Option<&std::path::Path>,
+    local_bin: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    if let Some(path) = explicit {
+        return vec![path.to_path_buf()];
+    }
+    let mut paths = Vec::new();
+    let mut push = |path: std::path::PathBuf| {
+        if !paths
+            .iter()
+            .any(|known: &std::path::PathBuf| known == &path)
+        {
+            paths.push(path);
+        }
+    };
+    push(current_exe.to_path_buf());
+    let managed = home.join("bin/mycelium");
+    if managed.is_file() {
+        push(managed);
+    }
+    if let Some(local) = local_bin.filter(|path| path.is_file()) {
+        push(local.to_path_buf());
+    }
+    paths
+}
+
+struct StagedBinary {
+    destination: std::path::PathBuf,
+    candidate: std::path::PathBuf,
+    previous: std::path::PathBuf,
+    failed: std::path::PathBuf,
+    previous_moved: bool,
+    installed: bool,
+}
+
+fn stage_binaries(
+    artifact: &std::path::Path,
+    destinations: &[std::path::PathBuf],
+) -> Result<Vec<StagedBinary>, ClientError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut staged = Vec::new();
+    let result = (|| {
+        for destination in destinations {
+            let metadata = std::fs::symlink_metadata(destination).map_err(ClientError::Io)?;
+            if !metadata.file_type().is_file() {
+                return Err(err_usage(&format!(
+                    "installed binary {} is not a regular file",
+                    destination.display()
+                )));
+            }
+            myceliumd::software_apt::require_native_executable(destination)
+                .map_err(|error| err_usage(&error.to_string()))?;
+            let parent = destination
+                .parent()
+                .ok_or_else(|| err_usage("installed binary has no parent directory"))?;
+            let name = destination
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| err_usage("installed binary name is not UTF-8"))?;
+            let candidate = parent.join(format!(".{name}.candidate"));
+            let previous = parent.join(format!(".{name}.previous"));
+            let failed = parent.join(format!(".{name}.failed"));
+            std::fs::copy(artifact, &candidate).map_err(ClientError::Io)?;
+            let mode = metadata.permissions().mode();
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(mode))
+                .map_err(ClientError::Io)?;
+            let check = std::process::Command::new(&candidate)
+                .arg("_self-check")
+                .output()
+                .map_err(ClientError::Io)?;
+            if !check.status.success() {
+                return Err(err_usage("candidate binary failed self-check"));
+            }
+            staged.push(StagedBinary {
+                destination: destination.clone(),
+                candidate,
+                previous,
+                failed,
+                previous_moved: false,
+                installed: false,
+            });
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for item in &staged {
+            let _ = std::fs::remove_file(&item.candidate);
+        }
+        for destination in destinations {
+            if let (Some(parent), Some(name)) = (
+                destination.parent(),
+                destination.file_name().and_then(|name| name.to_str()),
+            ) {
+                let _ = std::fs::remove_file(parent.join(format!(".{name}.candidate")));
+            }
+        }
+        return Err(error);
+    }
+    Ok(staged)
+}
+
+fn install_staged(staged: &mut [StagedBinary]) -> Result<(), ClientError> {
+    for item in staged.iter_mut() {
+        if item.previous.exists() {
+            std::fs::remove_file(&item.previous).map_err(ClientError::Io)?;
+        }
+        std::fs::rename(&item.destination, &item.previous).map_err(ClientError::Io)?;
+        item.previous_moved = true;
+        if let Err(error) = std::fs::rename(&item.candidate, &item.destination) {
+            return Err(ClientError::Io(error));
+        }
+        item.installed = true;
+    }
+    Ok(())
+}
+
+fn rollback_staged(staged: &mut [StagedBinary]) -> Result<(), ClientError> {
+    let mut first_error = None;
+    for item in staged.iter_mut().rev() {
+        if item.installed {
+            if item.failed.exists() {
+                let _ = std::fs::remove_file(&item.failed);
+            }
+            if let Err(error) = std::fs::rename(&item.destination, &item.failed) {
+                if first_error.is_none() {
+                    first_error = Some(ClientError::Io(error));
+                }
+                continue;
+            }
+            item.installed = false;
+        }
+        if item.previous_moved {
+            match std::fs::rename(&item.previous, &item.destination) {
+                Ok(()) => item.previous_moved = false,
+                Err(error) if first_error.is_none() => {
+                    first_error = Some(ClientError::Io(error));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn cleanup_staged_candidates(staged: &[StagedBinary]) {
+    for item in staged {
+        let _ = std::fs::remove_file(&item.candidate);
+    }
+}
+
+async fn stop_unmanaged_daemon() {
+    if let Ok(mut client) = Client::try_connect().await {
+        let _ = client.request(&Request::Shutdown).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+}
+
 async fn activate_update(
     client: &mut Client,
     artifact: &std::path::Path,
-    destination: &std::path::Path,
+    destinations: &[std::path::PathBuf],
+    daemon_binary: &std::path::Path,
 ) -> Result<(), ClientError> {
-    myceliumd::software_apt::require_native_executable(destination)
-        .map_err(|error| err_usage(&error.to_string()))?;
-    use std::os::unix::fs::PermissionsExt;
-    let parent = destination
-        .parent()
-        .ok_or_else(|| err_usage("installed binary has no parent directory"))?;
-    let name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| err_usage("installed binary name is not UTF-8"))?;
-    let candidate = parent.join(format!(".{name}.candidate"));
-    let previous = parent.join(format!(".{name}.previous"));
-    let failed = parent.join(format!(".{name}.failed"));
-    std::fs::copy(artifact, &candidate).map_err(ClientError::Io)?;
-    let mode = std::fs::metadata(destination)
-        .map_err(ClientError::Io)?
-        .permissions()
-        .mode();
-    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(mode))
-        .map_err(ClientError::Io)?;
-    let check = std::process::Command::new(&candidate)
-        .arg("_self-check")
-        .output()
-        .map_err(ClientError::Io)?;
-    if !check.status.success() {
-        return Err(err_usage("candidate binary failed self-check"));
+    if destinations.is_empty() {
+        return Err(err_usage("no installed binary to activate"));
     }
+    let bytes = std::fs::read(artifact).map_err(ClientError::Io)?;
+    let expected_digest = mycelium_peer_protocol::sha256_hex(&bytes);
+    let old_daemon_digest = client
+        .peer_pid()
+        .ok()
+        .flatten()
+        .and_then(|pid| myceliumd::software_service::process_executable_digest(pid).ok())
+        .or_else(|| {
+            std::fs::read(daemon_binary)
+                .ok()
+                .map(|bytes| mycelium_peer_protocol::sha256_hex(&bytes))
+        });
+    let mut staged = stage_binaries(artifact, destinations)?;
     let supervisor = active_supervisor();
     if let Some(supervisor) = supervisor {
         if let Some(pid) = supervisor.systemd_pid()? {
             if !supervised_peer_matches(pid, client.peer_pid()?) {
+                cleanup_staged_candidates(&staged);
                 return Err(err_usage("socket daemon is not owned by the Mycelium supervisor; reconcile the service before updating"));
             }
         }
     }
     if let Some(supervisor) = supervisor {
-        supervisor.stop()?;
+        if let Err(error) = supervisor.stop() {
+            cleanup_staged_candidates(&staged);
+            return Err(error);
+        }
     } else {
         let _ = client.request(&Request::Shutdown).await;
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    if previous.exists() {
-        std::fs::remove_file(&previous).map_err(ClientError::Io)?;
+    if let Err(error) = install_staged(&mut staged) {
+        let _ = rollback_staged(&mut staged);
+        let _ = start_daemon(supervisor, daemon_binary);
+        return Err(error);
     }
-    std::fs::rename(destination, &previous).map_err(ClientError::Io)?;
-    if let Err(error) = std::fs::rename(&candidate, destination) {
-        let _ = std::fs::rename(&previous, destination);
-        return Err(ClientError::Io(error));
+    if let Err(error) = start_daemon(supervisor, daemon_binary) {
+        if let Some(supervisor) = supervisor {
+            let _ = supervisor.stop();
+        } else {
+            stop_unmanaged_daemon().await;
+        }
+        let rollback = rollback_staged(&mut staged);
+        let _ = start_daemon(supervisor, daemon_binary);
+        if let Ok(()) = rollback {
+            let _ = wait_for_daemon(supervisor, old_daemon_digest.as_deref()).await;
+        }
+        return Err(error);
     }
-    start_daemon(supervisor, destination)?;
-    if wait_for_daemon(supervisor).await.is_ok() {
+    if wait_for_daemon(supervisor, Some(&expected_digest))
+        .await
+        .is_ok()
+    {
         return Ok(());
     }
 
     if let Some(supervisor) = supervisor {
         let _ = supervisor.stop();
+    } else {
+        stop_unmanaged_daemon().await;
     }
-    let _ = std::fs::rename(destination, &failed);
-    std::fs::rename(&previous, destination).map_err(ClientError::Io)?;
-    start_daemon(supervisor, destination)?;
-    wait_for_daemon(supervisor).await.map_err(|_| {
+    let rollback = rollback_staged(&mut staged);
+    let _ = start_daemon(supervisor, daemon_binary);
+    let restarted = wait_for_daemon(supervisor, old_daemon_digest.as_deref()).await;
+    if let Err(error) = rollback {
+        return Err(ClientError::Protocol(format!(
+            "candidate failed health check; rollback files failed: {error}; daemon restart: {}",
+            match restarted {
+                Ok(()) => "ok".into(),
+                Err(error) => error.to_string(),
+            }
+        )));
+    }
+    restarted.map_err(|_| {
         ClientError::Protocol(
             "candidate failed health check; rollback daemon also failed to start".into(),
         )
@@ -4321,7 +4530,10 @@ fn supervised_peer_matches(supervised_pid: u32, peer_pid: Option<u32>) -> bool {
     supervised_pid != 0 && peer_pid == Some(supervised_pid)
 }
 
-async fn wait_for_daemon(supervisor: Option<Supervisor>) -> Result<(), ClientError> {
+async fn wait_for_daemon(
+    supervisor: Option<Supervisor>,
+    expected_digest: Option<&str>,
+) -> Result<(), ClientError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match Client::try_connect().await {
@@ -4335,6 +4547,22 @@ async fn wait_for_daemon(supervisor: Option<Supervisor>) -> Result<(), ClientErr
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             continue;
                         }
+                    }
+                }
+                if let Some(expected) = expected_digest {
+                    let matched = match client.peer_pid()? {
+                        Some(pid) => myceliumd::software_service::process_executable_digest(pid)
+                            .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected)),
+                        None => false,
+                    };
+                    if !matched {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(ClientError::Protocol(
+                                "daemon did not start the activated binary".into(),
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
                     }
                 }
                 client.call(&Request::PeerList).await?;
@@ -6720,6 +6948,73 @@ mod ssh_command_tests {
         }));
     }
     use super::*;
+
+    #[test]
+    fn update_destinations_include_managed_and_cli_copies_once() {
+        let root = std::env::temp_dir().join(format!(
+            "mycelium-update-destinations-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join(".mycelium");
+        let local = root.join(".local/bin/mycelium");
+        let managed = home.join("bin/mycelium");
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&managed, "managed").unwrap();
+        std::fs::write(&local, "local").unwrap();
+
+        let from_local = update_destinations(&home, &local, None, Some(&local));
+        assert_eq!(from_local, vec![local.clone(), managed.clone()]);
+        let from_managed = update_destinations(&home, &managed, None, Some(&local));
+        assert_eq!(from_managed, vec![managed.clone(), local.clone()]);
+        let explicit = update_destinations(&home, &local, Some(&managed), Some(&local));
+        assert_eq!(explicit, vec![managed.clone()]);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn update_staging_and_rollback_restore_every_binary() {
+        let root =
+            std::env::temp_dir().join(format!("mycelium-update-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("mycelium-a");
+        let second = root.join("mycelium-b");
+        std::fs::write(&first, "old-a").unwrap();
+        std::fs::write(&second, "old-b").unwrap();
+        std::fs::write(first.with_file_name(".mycelium-a.candidate"), "new").unwrap();
+        std::fs::write(second.with_file_name(".mycelium-b.candidate"), "new").unwrap();
+        let mut staged = vec![
+            StagedBinary {
+                destination: first.clone(),
+                candidate: root.join(".mycelium-a.candidate"),
+                previous: root.join(".mycelium-a.previous"),
+                failed: root.join(".mycelium-a.failed"),
+                previous_moved: false,
+                installed: false,
+            },
+            StagedBinary {
+                destination: second.clone(),
+                candidate: root.join(".mycelium-b.candidate"),
+                previous: root.join(".mycelium-b.previous"),
+                failed: root.join(".mycelium-b.failed"),
+                previous_moved: false,
+                installed: false,
+            },
+        ];
+        install_staged(&mut staged).unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "new");
+        rollback_staged(&mut staged).unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old-a");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "old-b");
+        assert!(root.join(".mycelium-a.failed").exists());
+        assert!(root.join(".mycelium-b.failed").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn update_health_rejects_stale_or_unmanaged_socket_daemons() {
