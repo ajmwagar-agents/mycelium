@@ -3657,6 +3657,7 @@ fn rollout_nodes(
     state: &myceliumd::UpdateState,
     running: &myceliumd::updates::RunningRelease,
     now: u64,
+    candidate_target: &str,
 ) -> Vec<myceliumd::update_policy::RolloutNode> {
     let mut nodes = Vec::new();
     let hello = &local["hello"];
@@ -3679,6 +3680,7 @@ fn rollout_nodes(
             activation_state: Some(activation_state).filter(|value| !value.is_empty()),
             activated_at: state.activated_at,
             last_seen: now,
+            release_target: Some(candidate_target.to_owned()),
         });
     }
     for peer in peers.as_array().into_iter().flatten() {
@@ -3702,6 +3704,9 @@ fn rollout_nodes(
                 .as_str()
                 .and_then(|value| value.parse().ok()),
             last_seen: peer["last_seen"].as_u64().unwrap_or(0),
+            release_target: metrics["mycelium_update.release_target"]
+                .as_str()
+                .map(str::to_owned),
         });
     }
     nodes
@@ -3790,7 +3795,7 @@ async fn update_auto_run() -> Result<Vec<String>, ClientError> {
             .await
             .map_err(|error| err_usage(&format!("rollout node observation: {error}")))?;
         let peers = client.call(&Request::PeerList).await?;
-        let nodes = rollout_nodes(&local, &peers, &state, &running, now);
+        let nodes = rollout_nodes(&local, &peers, &state, &running, now, &release.target);
         let local_id = local["hello"]["node_id"].as_str().unwrap_or_default();
         let gate = myceliumd::update_policy::evaluate_rollout(
             &policy,

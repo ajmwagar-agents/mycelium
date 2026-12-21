@@ -71,6 +71,12 @@ Policy rules:
   in earlier waves reports fresh evidence (`last_seen` within
   `evidence-max-age`), is `active` on the exact signed candidate digest, and
   has completed that wave's `soak`.
+- Digest matching is scoped to the candidate's release target. Peers on a
+  different target cannot run the same signed artifact, so they must still be
+  fresh, `active`, have an activation timestamp, and finish the wave soak, but
+  their installed digest is not compared to the candidate. Peers with no
+  target evidence fail closed unless their installed digest already matches the
+  candidate.
 - Within a wave, nodes are serialized by node id with `max-unavailable = 1`; a
   node waits for earlier-ranked nodes and will not overlap another activating
   node.
