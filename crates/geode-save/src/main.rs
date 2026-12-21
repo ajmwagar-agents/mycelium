@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 const EMBED_HTML: &str = include_str!("../assets/embed.html");
 const EMBED_JS: &str = include_str!("../assets/embed.js");
 const HOST_JS: &str = include_str!("../assets/secure-save.js");
+const PAGE_HTML: &str = include_str!("../assets/page.html");
+const PAGE_JS: &str = include_str!("../assets/page.js");
 
 const PROVIDER_ID: &str = "command-code-goat";
 const REFERENCE: &str = "geode://fungos/command-code-goat/key";
@@ -45,6 +47,191 @@ struct Config {
     allowed_ancestors: Vec<String>,
     reload_loki: bool,
     loki_health_url: String,
+    /// Origin serving /embed (hosted-fields iframe). Defaults to public_origin.
+    embed_origin: String,
+    /// Extra Origin values accepted on POST /api/save.
+    allowed_origins: Vec<String>,
+    profiles_file: PathBuf,
+    allow_test_provider: bool,
+    /// Dev/test only: mint host-page tokens without an SSO identity header.
+    allow_anonymous_host: bool,
+    host_label: String,
+}
+
+#[derive(Clone, Debug)]
+struct Provider {
+    id: String,
+    label: String,
+    reference: String,
+    purpose: String,
+    reload_loki: bool,
+}
+
+fn load_providers(config: &Config) -> Vec<Provider> {
+    let mut providers = Vec::new();
+    if let Ok(text) = fs::read_to_string(&config.profiles_file) {
+        let mut name: Option<String> = None;
+        let mut reference = String::new();
+        let mut purpose = String::new();
+        let mut flush = |name: &Option<String>, reference: &str, purpose: &str, out: &mut Vec<Provider>| {
+            if let Some(name) = name {
+                if !reference.is_empty() && !purpose.is_empty() {
+                    let (id, label, reload) = if name == "commandcode-goat" {
+                        (PROVIDER_ID.to_string(), DEFAULT_LABEL.to_string(), true)
+                    } else {
+                        (name.clone(), name.clone(), false)
+                    };
+                    out.push(Provider { id, label, reference: reference.to_string(), purpose: purpose.to_string(), reload_loki: reload });
+                }
+            }
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("[profiles.") {
+                flush(&name, &reference, &purpose, &mut providers);
+                name = Some(rest.trim_end_matches(']').trim().to_string());
+                reference.clear();
+                purpose.clear();
+            } else if let Some((k, v)) = line.split_once('=') {
+                let v = v.trim().trim_matches('"').to_string();
+                match k.trim() {
+                    "reference" => reference = v,
+                    "purpose" => purpose = v,
+                    _ => {}
+                }
+            }
+        }
+        flush(&name, &reference, &purpose, &mut providers);
+    }
+    if providers.is_empty() {
+        providers.push(Provider {
+            id: PROVIDER_ID.into(),
+            label: DEFAULT_LABEL.into(),
+            reference: REFERENCE.into(),
+            purpose: PURPOSE.into(),
+            reload_loki: true,
+        });
+    }
+    if config.allow_test_provider {
+        providers.push(Provider {
+            id: "geode-test".into(),
+            label: "Geode acceptance test (throwaway)".into(),
+            reference: "geode://fungos/geode-test/key".into(),
+            purpose: "geode.test".into(),
+            reload_loki: false,
+        });
+    }
+    providers
+}
+
+fn identity(request: &HttpRequest) -> Option<String> {
+    for header in ["x-vouch-email", "x-vouch-user", "x-palisade-user", "remote-user", "x-forwarded-user"] {
+        if let Some(value) = request.headers.get(header) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    if let Some(value) = request.headers.get("soil:principal") {
+        let value = value.trim();
+        if value.starts_with("oidc:") {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn mint_token(key: &[u8; 32], sub: &str, provider: &str) -> String {
+    let mut nonce_bytes = [0u8; 16];
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut nonce_bytes);
+    }
+    let nonce: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let claims = TokenClaims {
+        sub: sub.to_string(),
+        provider: provider.to_string(),
+        exp: now_secs() + 600,
+        nonce,
+    };
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap_or_default());
+    let signature = URL_SAFE_NO_PAD.encode(hmac_sha256(key, payload.as_bytes()));
+    format!("{payload}.{signature}")
+}
+
+fn geode_metadata(socket: &Path, reference: &str) -> Option<Value> {
+    let request = json!({"op": "metadata", "reference": reference});
+    let mut stream = UnixStream::connect(socket).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    stream.write_all(format!("{request}\n").as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    serde_json::from_str(&response).ok()
+}
+
+fn host_page(request: &HttpRequest, config: &Config, key: &[u8; 32]) -> HttpResponse {
+    let actor = match identity(request) {
+        Some(actor) => actor,
+        None if config.allow_anonymous_host => "anonymous (dev)".to_string(),
+        None => {
+            return HttpResponse::text(
+                401,
+                "text/html; charset=utf-8",
+                "<!doctype html><title>Geode</title><p>SSO required. Open this page through the FPL ingress so your identity is vouched.</p>",
+            )
+        }
+    };
+    let providers = load_providers(config);
+    let mut options = String::new();
+    let mut tokens = serde_json::Map::new();
+    let mut rows = String::new();
+    for provider in &providers {
+        options.push_str(&format!(
+            "<option value=\"{}\">{}</option>",
+            html_attr(&provider.id),
+            html_attr(&provider.label)
+        ));
+        tokens.insert(provider.id.clone(), Value::String(mint_token(key, &actor, &provider.id)));
+        let meta = geode_metadata(&config.geode_socket, &provider.reference);
+        let (presence, rotated) = match &meta {
+            Some(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
+                let present = value.get("present").and_then(Value::as_bool).unwrap_or(false);
+                let rotated = value
+                    .get("metadata")
+                    .and_then(|m| m.get("rotated_at"))
+                    .and_then(Value::as_u64)
+                    .map(|ts| ts.to_string())
+                    .unwrap_or_else(|| "—".into());
+                (present, rotated)
+            }
+            _ => (false, "unknown".to_string()),
+        };
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td class=\"ref\">{}</td><td>{}</td><td><span class=\"badge {}">{}</span></td><td>{}</td></tr>",
+            html_attr(&provider.label),
+            html_attr(&provider.reference),
+            html_attr(&provider.purpose),
+            if presence { "present" } else { "missing" },
+            if presence { "present" } else { "missing" },
+            html_attr(&rotated),
+        ));
+    }
+    let embed_origin = if config.embed_origin.is_empty() {
+        config.public_origin.clone()
+    } else {
+        config.embed_origin.clone()
+    };
+    let html = PAGE_HTML
+        .replace("__HOST__", &html_attr(&config.host_label))
+        .replace("__ACTOR__", &html_attr(&actor))
+        .replace("__PROVIDER_OPTIONS__", &options)
+        .replace("__INVENTORY_ROWS__", &rows)
+        .replace("__EMBED_ORIGIN__", &html_attr(&embed_origin))
+        .replace("__TOKENS_JSON__", &Value::Object(tokens).to_string());
+    HttpResponse::text(200, "text/html; charset=utf-8", html).with_header(format!(
+        "Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; frame-src {embed_origin}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -88,6 +275,12 @@ impl Config {
             allowed_ancestors: vec!["https://hysteresis.myc".into()],
             reload_loki: false,
             loki_health_url: "http://127.0.0.1:4012/health".into(),
+            embed_origin: String::new(),
+            allowed_origins: Vec::new(),
+            profiles_file: home.join(".config/geode/profiles.toml"),
+            allow_test_provider: false,
+            allow_anonymous_host: false,
+            host_label: "this host".into(),
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -104,6 +297,12 @@ impl Config {
                 "--allow-ancestor" => config.allowed_ancestors.push(value("--allow-ancestor")?),
                 "--reload-loki" => config.reload_loki = true,
                 "--loki-health-url" => config.loki_health_url = value("--loki-health-url")?,
+                "--embed-origin" => config.embed_origin = value("--embed-origin")?,
+                "--allow-origin" => config.allowed_origins.push(value("--allow-origin")?),
+                "--profiles-file" => config.profiles_file = value("--profiles-file")?.into(),
+                "--allow-test-provider" => config.allow_test_provider = true,
+                "--allow-anonymous-host" => config.allow_anonymous_host = true,
+                "--host-label" => config.host_label = value("--host-label")?,
                 other => return Err(format!("unknown argument {other}").into()),
             }
         }
@@ -176,17 +375,28 @@ fn route(request: HttpRequest, config: &Config, key: &[u8; 32]) -> HttpResponse 
             200,
             &json!({"ok": true, "service": "geode-save", "provider": PROVIDER_ID}),
         ),
+        ("GET", "/") | ("GET", "/keys") => host_page(&request, config, key),
+        ("GET", "/page.js") => HttpResponse::text(
+            200,
+            "application/javascript; charset=utf-8",
+            PAGE_JS,
+        ),
         ("GET", "/embed") => {
             let ancestors = if config.allowed_ancestors.is_empty() {
                 "'none'".to_string()
             } else {
                 config.allowed_ancestors.join(" ")
             };
+            let options: String = load_providers(config)
+                .iter()
+                .map(|p| format!("<option value=\"{}\">{}</option>", html_attr(&p.id), html_attr(&p.label)))
+                .collect();
             let html = EMBED_HTML
                 .replace(
                     "__ANCESTORS__",
                     &html_attr(&config.allowed_ancestors.join(" ")),
                 )
+                .replace("__PROVIDER_OPTIONS__", &options)
                 .replace("__DEFAULT_LABEL__", &html_attr(DEFAULT_LABEL));
             HttpResponse::text(200, "text/html; charset=utf-8", html).with_header(format!(
                 "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}"
@@ -227,7 +437,10 @@ struct TokenClaims {
 
 fn api_save(request: HttpRequest, config: &Config, key: &[u8; 32]) -> HttpResponse {
     if let Some(origin) = request.headers.get("origin") {
-        if !config.public_origin.is_empty() && origin != &config.public_origin {
+        let allowed = origin == &config.public_origin
+            || origin == &config.embed_origin
+            || config.allowed_origins.iter().any(|o| o == origin);
+        if !allowed {
             return deny(config, None, "origin is not the Geode save origin");
         }
     }
@@ -239,15 +452,17 @@ fn api_save(request: HttpRequest, config: &Config, key: &[u8; 32]) -> HttpRespon
         Ok(claims) => claims,
         Err(reason) => return deny(config, None, reason),
     };
-    if body.provider != PROVIDER_ID {
+    let providers = load_providers(config);
+    let Some(provider) = providers.iter().find(|p| p.id == body.provider) else {
         return deny(config, Some(&claims.sub), "provider is not enabled");
-    }
+    };
+    let provider = provider.clone();
     let label = body
         .label
         .as_deref()
         .map(str::trim)
         .filter(|label| !label.is_empty())
-        .unwrap_or(DEFAULT_LABEL);
+        .unwrap_or(&provider.label);
     if label.len() > MAX_LABEL || label.chars().any(|c| c.is_control()) {
         return deny(config, Some(&claims.sub), "label is invalid");
     }
@@ -267,8 +482,8 @@ fn api_save(request: HttpRequest, config: &Config, key: &[u8; 32]) -> HttpRespon
 
     let stored = match geode_store(
         &config.geode_socket,
-        REFERENCE,
-        PURPOSE,
+        &provider.reference,
+        &provider.purpose,
         label,
         &body.secret,
     ) {
@@ -280,8 +495,8 @@ fn api_save(request: HttpRequest, config: &Config, key: &[u8; 32]) -> HttpRespon
                     "at": now_secs(),
                     "actor": claims.sub,
                     "action": "save",
-                    "provider": PROVIDER_ID,
-                    "reference": REFERENCE,
+                    "provider": provider.id,
+                    "reference": provider.reference,
                     "label": label,
                     "outcome": "error",
                     "detail": reason,
@@ -293,13 +508,13 @@ fn api_save(request: HttpRequest, config: &Config, key: &[u8; 32]) -> HttpRespon
 
     let action = if stored.rotated { "rotate" } else { "add" };
     let mut loki_present = None;
-    if config.reload_loki {
+    if config.reload_loki && provider.reload_loki {
         loki_present = reload_loki(&config.loki_health_url);
     }
     let metadata = json!({
-        "provider": PROVIDER_ID,
-        "reference": REFERENCE,
-        "purpose": PURPOSE,
+        "provider": provider.id,
+        "reference": provider.reference,
+        "purpose": provider.purpose,
         "label": label,
         "action": action,
         "rotated": stored.rotated,
@@ -313,8 +528,8 @@ fn api_save(request: HttpRequest, config: &Config, key: &[u8; 32]) -> HttpRespon
             "at": now_secs(),
             "actor": claims.sub,
             "action": action,
-            "provider": PROVIDER_ID,
-            "reference": REFERENCE,
+            "provider": provider.id,
+            "reference": provider.reference,
             "label": label,
             "outcome": "ok",
             "rotated": stored.rotated,

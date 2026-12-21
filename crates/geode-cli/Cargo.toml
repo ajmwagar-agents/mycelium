@@ -1,0 +1,15 @@
+[package]
+name = "geode-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "geode CLI: list profiles, lease into a command, store/revoke credentials"
+
+[[bin]]
+name = "geode"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true

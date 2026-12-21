@@ -1,6 +1,8 @@
 (() => {
   const ancestors = (document.body.dataset.ancestors || '').split(/\s+/).filter(Boolean);
-  const token = new URLSearchParams(location.hash.slice(1)).get('token') || '';
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const token = hashParams.get('token') || '';
+  const wantedProvider = hashParams.get('provider') || '';
   const form = document.getElementById('save-form');
   const secretInput = document.getElementById('secret');
   const providerInput = document.getElementById('provider');
@@ -8,6 +10,13 @@
   const submit = document.getElementById('submit');
   const status = document.getElementById('status');
   let parentOrigin = null;
+  if (wantedProvider && [...providerInput.options].some((o) => o.value === wantedProvider)) {
+    providerInput.value = wantedProvider;
+    labelInput.value = providerInput.selectedOptions[0].textContent;
+  }
+  providerInput.addEventListener('change', () => {
+    labelInput.value = providerInput.selectedOptions[0].textContent;
+  });
 
   function setStatus(text, tone) {
     status.textContent = text;

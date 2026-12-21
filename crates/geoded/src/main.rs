@@ -50,6 +50,14 @@ enum Request {
         #[serde(default)]
         label: Option<String>,
     },
+    /// Metadata/presence only; never returns secret material.
+    Metadata {
+        reference: String,
+    },
+    /// Owner-operator revoke. Same-UID socket only, like store.
+    Delete {
+        reference: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +74,8 @@ struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<SecretMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    present: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -78,6 +88,7 @@ impl Response {
             handle: None,
             rotated: None,
             metadata: None,
+            present: None,
             error: Some(error.into()),
         }
     }
@@ -163,11 +174,59 @@ fn handle(stream: UnixStream, store: &Store<FileBackend>) -> Result<()> {
     let (response, action) = match request {
         Request::Lease { .. } => (lease(store, request), "issued lease"),
         Request::Store { .. } => (store_credential(store, request), "stored credential"),
+        Request::Metadata { .. } => (metadata(store, request), "read metadata"),
+        Request::Delete { .. } => (delete_credential(store, request), "deleted credential"),
     };
     if response.ok {
         eprintln!("geoded: {action}");
     }
     write_response(&stream, &response)
+}
+
+fn metadata(store: &Store<FileBackend>, request: Request) -> Response {
+    let Request::Metadata { reference } = request else {
+        return Response::denied("metadata handler received a non-metadata request");
+    };
+    let result = (|| -> Result<(String, Option<SecretMeta>)> {
+        let reference = GeodeRef::parse(&reference)?;
+        Ok((reference.as_reference(), store.describe(&reference)?))
+    })();
+    match result {
+        Ok((handle, metadata)) => Response {
+            ok: true,
+            secret_b64: None,
+            expires_at: None,
+            handle: Some(handle),
+            rotated: None,
+            present: Some(metadata.is_some()),
+            metadata,
+            error: None,
+        },
+        Err(error) => Response::denied(error.to_string()),
+    }
+}
+
+fn delete_credential(store: &Store<FileBackend>, request: Request) -> Response {
+    let Request::Delete { reference } = request else {
+        return Response::denied("delete handler received a non-delete request");
+    };
+    let result = (|| -> Result<(String, bool)> {
+        let reference = GeodeRef::parse(&reference)?;
+        Ok((reference.as_reference(), store.delete(&reference)?))
+    })();
+    match result {
+        Ok((handle, deleted)) => Response {
+            ok: true,
+            secret_b64: None,
+            expires_at: None,
+            handle: Some(handle),
+            rotated: None,
+            metadata: None,
+            present: Some(!deleted),
+            error: None,
+        },
+        Err(error) => Response::denied(error.to_string()),
+    }
 }
 
 fn lease(store: &Store<FileBackend>, request: Request) -> Response {
@@ -197,6 +256,7 @@ fn lease(store: &Store<FileBackend>, request: Request) -> Response {
             handle: None,
             rotated: None,
             metadata: None,
+            present: None,
             error: None,
         },
         Err(error) => Response::denied(error.to_string()),
@@ -247,6 +307,7 @@ fn store_credential(store: &Store<FileBackend>, request: Request) -> Response {
             handle: Some(handle),
             rotated: Some(rotated),
             metadata: Some(metadata),
+            present: None,
             error: None,
         },
         Err(error) => Response::denied(error.to_string()),

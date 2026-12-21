@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Geode — keys</title>
+<style>
+:root { color-scheme: dark; --bg:#05070a; --panel:#0d1218; --line:#1d2a36; --text:#e8f4f8; --muted:#8fa6b3; --accent:#39d5e8; --ok:#5ce1c2; --danger:#ff8b8b; }
+* { box-sizing:border-box; }
+body { margin:0; padding:20px 16px 40px; background:radial-gradient(900px 500px at 50% -10%, #0b2233, var(--bg)); color:var(--text); font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; }
+main { max-width:760px; margin:0 auto; }
+h1 { font-size:22px; margin:0 0 4px; letter-spacing:-.01em; }
+h1 .ring { color:var(--accent); }
+p.sub { color:var(--muted); margin:0 0 18px; font-size:13px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:16px; }
+.card h2 { font-size:14px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th, td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:600; }
+td.ref { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; overflow-wrap:anywhere; }
+.badge { display:inline-block; padding:1px 8px; border-radius:999px; border:1px solid var(--line); font-size:11px; }
+.badge.present { color:var(--ok); border-color:#245c50; }
+.badge.missing { color:var(--danger); border-color:#6e2b2b; }
+label { display:grid; gap:5px; font-size:12px; color:var(--muted); margin-bottom:11px; }
+select { width:100%; min-height:42px; border:1px solid var(--line); border-radius:10px; background:#0a0f14; color:var(--text); padding:9px 11px; font:inherit; }
+iframe { width:100%; height:430px; border:1px solid var(--line); border-radius:12px; background:#0d1014; }
+.status { margin-top:12px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; color:var(--muted); font-size:12px; overflow-wrap:anywhere; min-height:42px; }
+.status[data-tone="ok"] { color:var(--ok); border-color:#245c50; }
+.status[data-tone="error"] { color:var(--danger); border-color:#6e2b2b; }
+.actor { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span class="ring">◎</span> Geode</h1>
+  <p class="sub">Owner-local credential store on __HOST__. Metadata and presence only — secret values never render here. <span class="actor">Signed in as __ACTOR__.</span></p>
+
+  <section class="card">
+    <h2>Save / rotate a key</h2>
+    <label>Credential
+      <select id="provider">__PROVIDER_OPTIONS__</select>
+    </label>
+    <iframe id="secure-save-frame" data-secure-save data-origin="__EMBED_ORIGIN__"
+      sandbox="allow-scripts allow-same-origin" title="Geode secure credential save"></iframe>
+    <div id="mu-secure-status" class="status" role="status" aria-live="polite">The secret field is isolated in the Geode origin; this page only receives a handle.</div>
+  </section>
+
+  <section class="card">
+    <h2>Inventory</h2>
+    <table>
+      <thead><tr><th>Profile</th><th>Reference</th><th>Purpose</th><th>Presence</th><th>Rotated</th></tr></thead>
+      <tbody>__INVENTORY_ROWS__</tbody>
+    </table>
+  </section>
+</main>
+<script>window.__GEODE_TOKENS__ = __TOKENS_JSON__; window.__GEODE_EMBED_ORIGIN__ = "__EMBED_ORIGIN__";</script>
+<script src="/secure-save.js" defer></script>
+<script src="/page.js" defer></script>
+</body>
+</html>
