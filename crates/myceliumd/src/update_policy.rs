@@ -193,6 +193,11 @@ pub struct RolloutNode {
     pub activation_state: Option<String>,
     pub activated_at: Option<u64>,
     pub last_seen: u64,
+    /// Release target, e.g. `x86_64-unknown-linux-gnu` or
+    /// `aarch64-apple-darwin`. A candidate digest only identifies one target's
+    /// binary, so rollout gates compare digests only within the local target.
+    #[serde(default)]
+    pub release_target: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +294,31 @@ fn stale_evidence(node: &RolloutNode, now: u64, max_age_secs: u64) -> bool {
     node.last_seen == 0 || now.saturating_sub(node.last_seen) > max_age_secs
 }
 
+fn peer_target(node: &RolloutNode) -> Option<&str> {
+    node.release_target
+        .as_deref()
+        .filter(|target| !target.is_empty())
+}
+
+/// Whether this peer must match the candidate digest exactly. A peer that has
+/// not gossiped its target yet is treated as same-target only when its installed
+/// digest already equals the candidate; otherwise there is not enough evidence
+/// to rule out an unupdated same-target node, so the gate fails closed.
+fn compares_to_candidate(
+    node: &RolloutNode,
+    local_target: &str,
+    candidate_digest: &str,
+) -> Result<bool, String> {
+    match peer_target(node) {
+        Some(target) => Ok(target == local_target),
+        None if node.installed_digest.as_deref() == Some(candidate_digest) => Ok(true),
+        None => Err(format!(
+            "node `{}` has no release target evidence",
+            node.hostname
+        )),
+    }
+}
+
 /// Evaluate the serial rollout policy for one local node.
 ///
 /// Earlier waves must be fresh, active on the candidate digest, and soaked.
@@ -314,6 +344,15 @@ pub fn evaluate_rollout(
         return RolloutGate::Halted {
             wave: None,
             reason: format!("local node `{local_node_id}` is missing from rollout observations"),
+        };
+    };
+    let Some(local_target) = peer_target(local) else {
+        return RolloutGate::Halted {
+            wave: None,
+            reason: format!(
+                "local node `{}` has no release target evidence",
+                local.hostname
+            ),
         };
     };
     let local_wave = policy
@@ -375,12 +414,35 @@ pub fn evaluate_rollout(
                     ),
                 };
             }
-            if node.installed_digest.as_deref() != Some(candidate_digest) || state != "active" {
+            let same_target = match compares_to_candidate(node, local_target, candidate_digest) {
+                Ok(value) => value,
+                Err(reason) => {
+                    return RolloutGate::Halted {
+                        wave: Some(wave.name.clone()),
+                        reason: format!("wave `{}` {reason}", wave.name),
+                    }
+                }
+            };
+            if same_target {
+                if node.installed_digest.as_deref() != Some(candidate_digest) || state != "active" {
+                    return RolloutGate::Waiting {
+                        wave: Some(wave.name.clone()),
+                        reason: format!(
+                            "wave `{}` node `{}` is not active on the candidate",
+                            wave.name, node.hostname
+                        ),
+                    };
+                }
+            } else if state != "active" {
+                // Another target cannot run this candidate digest. It still has
+                // to be fresh, healthy and settled before this wave advances.
                 return RolloutGate::Waiting {
                     wave: Some(wave.name.clone()),
                     reason: format!(
-                        "wave `{}` node `{}` is not active on the candidate",
-                        wave.name, node.hostname
+                        "wave `{}` node `{}` (target `{}`) is not active",
+                        wave.name,
+                        node.hostname,
+                        peer_target(node).unwrap_or("unknown")
                     ),
                 };
             }
@@ -463,8 +525,22 @@ pub fn evaluate_rollout(
                 ),
             };
         }
+        let same_target = match compares_to_candidate(node, local_target, candidate_digest) {
+            Ok(value) => value,
+            Err(reason) => {
+                return RolloutGate::Halted {
+                    wave: Some(local_wave.name.clone()),
+                    reason: format!("wave `{}` {reason}", local_wave.name),
+                }
+            }
+        };
         if rank < local_rank {
-            if node.installed_digest.as_deref() != Some(candidate_digest) || state != "active" {
+            let ready = if same_target {
+                node.installed_digest.as_deref() == Some(candidate_digest) && state == "active"
+            } else {
+                state == "active"
+            };
+            if !ready {
                 return RolloutGate::Waiting {
                     wave: Some(local_wave.name.clone()),
                     reason: format!(
@@ -1119,6 +1195,7 @@ mod tests {
             activation_state: state.map(str::to_owned),
             activated_at,
             last_seen,
+            release_target: Some("x86_64-unknown-linux-gnu".into()),
         }
     }
 
@@ -1319,6 +1396,117 @@ mod tests {
         let mystery = node("m", "mystery", "unknown-site", None, None, None, 1000);
         let gate = evaluate_rollout(&policy, &[mystery], "m", &digest, 1000);
         assert!(matches!(gate, RolloutGate::NotTarget { .. }), "{gate:?}");
+    }
+
+    #[test]
+    fn mixed_target_peers_are_gated_without_digest_equality() {
+        let policy = example_policy();
+        let candidate = "a".repeat(64);
+        let mut local = node(
+            "000",
+            "studio",
+            "wagar-house",
+            Some(&"b".repeat(64)),
+            Some("active"),
+            Some(100),
+            5000,
+        );
+        local.release_target = Some("aarch64-apple-darwin".into());
+        let mut batty = node(
+            "111",
+            "batty",
+            "fpl",
+            Some(&"c".repeat(64)),
+            Some("active"),
+            Some(100),
+            5000,
+        );
+        batty.release_target = Some("x86_64-unknown-linux-gnu".into());
+        let mut spark = node(
+            "222",
+            "spark",
+            "fpl",
+            Some(&"d".repeat(64)),
+            Some("active"),
+            Some(100),
+            5000,
+        );
+        spark.release_target = Some("aarch64-unknown-linux-gnu".into());
+
+        let nodes = vec![local.clone(), batty.clone(), spark.clone()];
+        let gate = evaluate_rollout(&policy, &nodes, "000", &candidate, 1000);
+        assert!(matches!(gate, RolloutGate::Waiting { .. }), "{gate:?}");
+        let gate = evaluate_rollout(&policy, &nodes, "000", &candidate, 5000);
+        assert!(matches!(gate, RolloutGate::Ready { .. }), "{gate:?}");
+
+        let mut activating = spark.clone();
+        activating.activation_state = Some("activating".into());
+        let gate = evaluate_rollout(
+            &policy,
+            &[local.clone(), batty.clone(), activating],
+            "000",
+            &candidate,
+            5000,
+        );
+        assert!(matches!(gate, RolloutGate::Waiting { .. }), "{gate:?}");
+
+        let mut failed = spark.clone();
+        failed.activation_state = Some("failed".into());
+        let gate = evaluate_rollout(
+            &policy,
+            &[local.clone(), batty.clone(), failed],
+            "000",
+            &candidate,
+            5000,
+        );
+        assert!(matches!(gate, RolloutGate::Halted { .. }), "{gate:?}");
+
+        let mut stale = spark;
+        stale.last_seen = 1;
+        let gate = evaluate_rollout(&policy, &[local, batty, stale], "000", &candidate, 5000);
+        assert!(matches!(gate, RolloutGate::Halted { .. }), "{gate:?}");
+    }
+
+    #[test]
+    fn missing_target_evidence_fails_closed() {
+        let policy = example_policy();
+        let candidate = "a".repeat(64);
+        let mut local = node(
+            "000",
+            "studio",
+            "wagar-house",
+            Some(&"b".repeat(64)),
+            Some("active"),
+            Some(100),
+            5000,
+        );
+        local.release_target = Some("aarch64-apple-darwin".into());
+        let batty = node(
+            "111",
+            "batty",
+            "fpl",
+            Some(&"c".repeat(64)),
+            Some("active"),
+            Some(100),
+            5000,
+        );
+        let mut unknown = batty;
+        unknown.release_target = None;
+        let gate = evaluate_rollout(
+            &policy,
+            &[local.clone(), unknown.clone()],
+            "000",
+            &candidate,
+            5000,
+        );
+        assert!(matches!(gate, RolloutGate::Halted { .. }), "{gate:?}");
+
+        // Matching the candidate digest is enough to prove same-target when the
+        // older peer has not gossiped a target label yet.
+        let mut proven = unknown;
+        proven.installed_digest = Some(candidate.clone());
+        let gate = evaluate_rollout(&policy, &[local, proven], "000", &candidate, 5000);
+        assert!(matches!(gate, RolloutGate::Ready { .. }), "{gate:?}");
     }
 
     #[test]
