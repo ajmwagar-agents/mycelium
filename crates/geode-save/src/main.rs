@@ -208,7 +208,7 @@ fn host_page(request: &HttpRequest, config: &Config, key: &[u8; 32]) -> HttpResp
             _ => (false, "unknown".to_string()),
         };
         rows.push_str(&format!(
-            "<tr><td>{}</td><td class=\"ref\">{}</td><td>{}</td><td><span class=\"badge {}">{}</span></td><td>{}</td></tr>",
+            "<tr><td>{}</td><td class=\"ref\">{}</td><td>{}</td><td><span class=\"badge {}\">{}</span></td><td>{}</td></tr>",
             html_attr(&provider.label),
             html_attr(&provider.reference),
             html_attr(&provider.purpose),
