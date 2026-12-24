@@ -242,6 +242,24 @@ impl ReplicaProfile {
     pub fn seal(
         profile_id: impl Into<String>,
         recipient: &RecipientKey,
+        entries: Vec<(GeodeRef, StoredRecord)>,
+        now: u64,
+        expires_at: u64,
+    ) -> Result<Self, GeodeError> {
+        Self::seal_for_public(
+            profile_id,
+            &recipient.public_bytes(),
+            entries,
+            now,
+            expires_at,
+        )
+    }
+
+    /// Seal for a recipient known only by public key. This is the fanout
+    /// path: the source host must never hold a target's recipient secret.
+    pub fn seal_for_public(
+        profile_id: impl Into<String>,
+        recipient_public: &[u8; 32],
         mut entries: Vec<(GeodeRef, StoredRecord)>,
         now: u64,
         expires_at: u64,
@@ -257,8 +275,8 @@ impl ReplicaProfile {
             return Err(replay_error("invalid replica profile identity or size"));
         }
         entries.sort_by_key(|left| left.0.as_reference());
-        let recipient_fingerprint = recipient.fingerprint();
-        let public = recipient.public_bytes();
+        let recipient_fingerprint = fingerprint(recipient_public);
+        let public = *recipient_public;
         let envelopes = entries
             .iter()
             .map(|(reference, record)| {

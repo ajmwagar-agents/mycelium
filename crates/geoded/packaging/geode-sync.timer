@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Geode desired-state sync reconcile periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

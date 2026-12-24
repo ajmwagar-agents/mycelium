@@ -9,6 +9,15 @@
 //! Secret Service, or TPM sealing: the key file sits next to the store, so a
 //! copied disk still contains both pieces. It exists so `geoded` can be useful
 //! on a headless host before a platform backend lands.
+//!
+//! Multi-process coherence: the broker (`geoded`) and operator processes
+//! (`geoded --put`, `geode-sync import`) share one store file. Entries are
+//! cached in memory, so every read/write first stats the file and reloads
+//! when another process replaced it (atomic rename changes the inode);
+//! writes additionally hold an advisory lock file across reload+flush.
+//! Without this, an import done while the broker runs is invisible to the
+//! broker and is clobbered by its next flush (the old stop/import/start
+//! dance). With it, import-while-running is the normal path.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -43,11 +52,90 @@ struct DiskEntry {
     ciphertext: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DiskStamp {
+    len: u64,
+    modified_nanos: u128,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        metadata.ino()
+    };
+    Some(DiskStamp {
+        len: metadata.len(),
+        modified_nanos,
+        #[cfg(unix)]
+        inode,
+    })
+}
+
+struct State {
+    entries: BTreeMap<GeodeRef, StoredRecord>,
+    stamp: Option<DiskStamp>,
+}
+
+/// Advisory cross-process write lock (create_new lock file, stale-broken).
+/// Held only across reload+flush; reads rely on atomic rename.
+struct WriteLock {
+    path: PathBuf,
+}
+
+impl WriteLock {
+    fn acquire(store_path: &Path) -> Result<Self, GeodeError> {
+        let path = store_path.with_extension("lock");
+        for _ in 0..250 {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .map(|t| t.elapsed().map(|age| age.as_secs() > 30).unwrap_or(false))
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => {
+                    return Err(GeodeError::Backend(format!(
+                        "file backend: store lock {error}"
+                    )))
+                }
+            }
+        }
+        Err(GeodeError::Backend(
+            "file backend: store lock contended; refusing to risk a clobber".into(),
+        ))
+    }
+}
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// An encrypted, atomically rewritten credential file.
 pub struct FileBackend {
     path: PathBuf,
     cipher: Aes256Gcm,
-    entries: RwLock<BTreeMap<GeodeRef, StoredRecord>>,
+    state: RwLock<State>,
 }
 
 impl std::fmt::Debug for FileBackend {
@@ -56,7 +144,7 @@ impl std::fmt::Debug for FileBackend {
             .field("path", &self.path)
             .field(
                 "entries",
-                &self.entries.read().map(|e| e.len()).unwrap_or(0),
+                &self.state.read().map(|s| s.entries.len()).unwrap_or(0),
             )
             .finish()
     }
@@ -68,60 +156,93 @@ impl FileBackend {
         let path = path.into();
         let cipher = Aes256Gcm::new_from_slice(&key)
             .map_err(|_| GeodeError::Backend("file backend: invalid key length".into()))?;
-        let entries = if path.exists() {
-            let bytes = fs::read(&path)
-                .map_err(|error| GeodeError::Backend(format!("file backend: read {error}")))?;
-            let disk: DiskFile = serde_json::from_slice(&bytes)
-                .map_err(|error| GeodeError::Backend(format!("file backend: parse {error}")))?;
-            if disk.version != FILE_VERSION {
-                return Err(GeodeError::Backend(
-                    "file backend: unsupported store version".into(),
-                ));
-            }
-            let mut entries = BTreeMap::new();
-            for (reference, entry) in disk.entries {
-                let reference = GeodeRef::parse(&reference)
-                    .map_err(|error| GeodeError::Backend(format!("file backend: {error}")))?;
-                let nonce = STANDARD
-                    .decode(entry.nonce)
-                    .map_err(|_| GeodeError::Backend("file backend: invalid nonce".into()))?;
-                let ciphertext = STANDARD
-                    .decode(entry.ciphertext)
-                    .map_err(|_| GeodeError::Backend("file backend: invalid ciphertext".into()))?;
-                let plaintext = cipher
-                    .decrypt(
-                        Nonce::from_slice(&nonce),
-                        Payload {
-                            msg: &ciphertext,
-                            aad: reference.as_reference().as_bytes(),
-                        },
-                    )
-                    .map_err(|_| {
-                        GeodeError::Backend(format!(
-                            "file backend: cannot decrypt {reference} (wrong key or corruption)"
-                        ))
-                    })?;
-                entries.insert(
-                    reference,
-                    StoredRecord::new(crate::secret::SecretBytes::new(plaintext), entry.meta),
-                );
-            }
-            entries
-        } else {
-            BTreeMap::new()
-        };
+        let entries = Self::load(&path, &cipher)?;
+        let stamp = disk_stamp(&path);
         Ok(Self {
             path,
             cipher,
-            entries: RwLock::new(entries),
+            state: RwLock::new(State { entries, stamp }),
         })
+    }
+
+    fn load(
+        path: &Path,
+        cipher: &Aes256Gcm,
+    ) -> Result<BTreeMap<GeodeRef, StoredRecord>, GeodeError> {
+        if !path.exists() {
+            return Ok(BTreeMap::new());
+        }
+        let bytes = fs::read(path)
+            .map_err(|error| GeodeError::Backend(format!("file backend: read {error}")))?;
+        let disk: DiskFile = serde_json::from_slice(&bytes)
+            .map_err(|error| GeodeError::Backend(format!("file backend: parse {error}")))?;
+        if disk.version != FILE_VERSION {
+            return Err(GeodeError::Backend(
+                "file backend: unsupported store version".into(),
+            ));
+        }
+        let mut entries = BTreeMap::new();
+        for (reference, entry) in disk.entries {
+            let reference = GeodeRef::parse(&reference)
+                .map_err(|error| GeodeError::Backend(format!("file backend: {error}")))?;
+            let nonce = STANDARD
+                .decode(entry.nonce)
+                .map_err(|_| GeodeError::Backend("file backend: invalid nonce".into()))?;
+            let ciphertext = STANDARD
+                .decode(entry.ciphertext)
+                .map_err(|_| GeodeError::Backend("file backend: invalid ciphertext".into()))?;
+            let plaintext = cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: reference.as_reference().as_bytes(),
+                    },
+                )
+                .map_err(|_| {
+                    GeodeError::Backend(format!(
+                        "file backend: cannot decrypt {reference} (wrong key or corruption)"
+                    ))
+                })?;
+            entries.insert(
+                reference,
+                StoredRecord::new(crate::secret::SecretBytes::new(plaintext), entry.meta),
+            );
+        }
+        Ok(entries)
+    }
+
+    /// Reload when another process replaced the store file. This is the
+    /// broker-reload fix: no stop/import/start, no cache clobber.
+    fn reload_if_changed(&self) -> Result<(), GeodeError> {
+        let stamp = disk_stamp(&self.path);
+        {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| GeodeError::Backend("file backend: lock poisoned".into()))?;
+            if state.stamp == stamp {
+                return Ok(());
+            }
+        }
+        let entries = Self::load(&self.path, &self.cipher)?;
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| GeodeError::Backend("file backend: lock poisoned".into()))?;
+        // Re-check under the write lock: a concurrent reload may have won.
+        if state.stamp != stamp {
+            state.entries = entries;
+            state.stamp = stamp;
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    fn flush(&self, entries: &BTreeMap<GeodeRef, StoredRecord>) -> Result<(), GeodeError> {
+    fn flush(&self, entries: &BTreeMap<GeodeRef, StoredRecord>) -> Result<Option<DiskStamp>, GeodeError> {
         let mut disk_entries = BTreeMap::new();
         for (reference, record) in entries {
             record
@@ -178,44 +299,50 @@ impl FileBackend {
         }
         fs::rename(&temporary, &self.path)
             .map_err(|error| GeodeError::Backend(format!("file backend: rename {error}")))?;
-        Ok(())
+        Ok(disk_stamp(&self.path))
     }
 }
 
 impl Backend for FileBackend {
     fn read(&self, reference: &GeodeRef) -> Result<Option<StoredRecord>, GeodeError> {
+        self.reload_if_changed()?;
         Ok(self
-            .entries
+            .state
             .read()
             .map_err(|_| GeodeError::Backend("file backend: lock poisoned".into()))?
+            .entries
             .get(reference)
             .map(|record| StoredRecord::new(record.secret.clone(), record.meta.clone())))
     }
 
     fn write(&self, reference: &GeodeRef, record: StoredRecord) -> Result<(), GeodeError> {
-        let mut guard = self
-            .entries
+        let _lock = WriteLock::acquire(&self.path)?;
+        self.reload_if_changed()?;
+        let mut state = self
+            .state
             .write()
             .map_err(|_| GeodeError::Backend("file backend: lock poisoned".into()))?;
-        let mut candidate = guard.clone();
+        let mut candidate = state.entries.clone();
         candidate.insert(reference.clone(), record);
-        self.flush(&candidate)?;
-        *guard = candidate;
+        state.stamp = self.flush(&candidate)?;
+        state.entries = candidate;
         Ok(())
     }
 
     fn delete(&self, reference: &GeodeRef) -> Result<bool, GeodeError> {
-        let mut guard = self
-            .entries
+        let _lock = WriteLock::acquire(&self.path)?;
+        self.reload_if_changed()?;
+        let mut state = self
+            .state
             .write()
             .map_err(|_| GeodeError::Backend("file backend: lock poisoned".into()))?;
-        if !guard.contains_key(reference) {
+        if !state.entries.contains_key(reference) {
             return Ok(false);
         }
-        let mut candidate = guard.clone();
+        let mut candidate = state.entries.clone();
         candidate.remove(reference);
-        self.flush(&candidate)?;
-        *guard = candidate;
+        state.stamp = self.flush(&candidate)?;
+        state.entries = candidate;
         Ok(true)
     }
 
@@ -265,6 +392,34 @@ mod tests {
         );
         drop(backend);
         assert!(FileBackend::open(&path, [8u8; 32]).is_err());
+    }
+
+    #[test]
+    fn external_import_is_visible_and_not_clobbered() {
+        // Broker process and importer process share one store file.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("geode.db");
+        let broker = FileBackend::open(&path, [3u8; 32]).unwrap();
+        let importer = FileBackend::open(&path, [3u8; 32]).unwrap();
+        let existing = GeodeRef::parse("geode://test/unit/existing").unwrap();
+        let imported = GeodeRef::parse("geode://test/unit/imported").unwrap();
+        broker.write(&existing, record("old")).unwrap();
+        // Import while the broker is running: no stop/start.
+        importer.write(&imported, record("new")).unwrap();
+        assert_eq!(
+            broker.read(&imported).unwrap().unwrap().secret.expose(),
+            b"new"
+        );
+        // Broker flush (e.g. lease last_used bookkeeping) must not clobber.
+        broker.write(&existing, record("old2")).unwrap();
+        assert_eq!(
+            importer.read(&imported).unwrap().unwrap().secret.expose(),
+            b"new"
+        );
+        assert_eq!(
+            importer.read(&existing).unwrap().unwrap().secret.expose(),
+            b"old2"
+        );
     }
 
     #[test]

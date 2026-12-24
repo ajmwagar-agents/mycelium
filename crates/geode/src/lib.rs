@@ -25,6 +25,7 @@ mod reference;
 mod replica;
 mod secret;
 mod store;
+mod sync;
 
 pub use audit::{AuditEvent, AuditLog, AuditOutcome, DenyReason};
 pub use backend::{
@@ -38,3 +39,7 @@ pub use reference::GeodeRef;
 pub use replica::{RecipientKey, ReplicaEnvelope, ReplicaProfile};
 pub use secret::{CredentialKind, Purpose, SecretBytes, SecretMeta};
 pub use store::{NewCredential, Store, MAX_LEASE, MIN_LEASE};
+pub use sync::{
+    canonical_profile_name, plan as sync_plan, HostSpec, PresenceReceipt, ProfileSpec, Registry,
+    Scope, SyncAction, REGISTRY_SCHEMA_VERSION,
+};

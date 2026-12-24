@@ -1,0 +1,13 @@
+[Unit]
+Description=Geode desired-state sync reconcile (seal planned + import envelopes)
+After=network-online.target geode.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# GEODE_SYNC_HOST is set per host in ~/.config/geode/sync.env (host name only).
+# Registry, envelopes and receipts live in the VFS-synced state dir; the
+# envelope/receipt files are ciphertext / metadata only.
+EnvironmentFile=%h/.config/geode/sync.env
+ExecStart=/bin/sh -c 'exec %h/.local/bin/geode-sync seal-planned --host "$GEODE_SYNC_HOST" --registry %h/.local/state/geode-sync/registry.json --receipts %h/.local/state/geode-sync/receipts.jsonl --out-dir %h/.local/state/geode-sync/envelopes'
+ExecStart=/bin/sh -c 'exec %h/.local/bin/geode-sync import-dir --host "$GEODE_SYNC_HOST" --registry %h/.local/state/geode-sync/registry.json --receipts %h/.local/state/geode-sync/receipts.jsonl --dir %h/.local/state/geode-sync/envelopes'
