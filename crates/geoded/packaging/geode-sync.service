@@ -9,5 +9,6 @@ Type=oneshot
 # Registry, envelopes and receipts live in the VFS-synced state dir; the
 # envelope/receipt files are ciphertext / metadata only.
 EnvironmentFile=%h/.config/geode/sync.env
+ExecStart=/bin/sh -c 'exec %h/.local/bin/geode-sync observe-all --host "$GEODE_SYNC_HOST" --registry %h/.local/state/geode-sync/registry.json'
 ExecStart=/bin/sh -c 'exec %h/.local/bin/geode-sync seal-planned --host "$GEODE_SYNC_HOST" --registry %h/.local/state/geode-sync/registry.json --receipts %h/.local/state/geode-sync/receipts.jsonl --out-dir %h/.local/state/geode-sync/envelopes'
 ExecStart=/bin/sh -c 'exec %h/.local/bin/geode-sync import-dir --host "$GEODE_SYNC_HOST" --registry %h/.local/state/geode-sync/registry.json --receipts %h/.local/state/geode-sync/receipts.jsonl --dir %h/.local/state/geode-sync/envelopes'

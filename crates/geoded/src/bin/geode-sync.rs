@@ -17,7 +17,18 @@
 //!     --recipient-key-file ~/.geode/replica.key --store S --key-file K \
 //!     --receipts receipts.jsonl
 //! geode-sync verify --profile P --registry R.json --store S --key-file K
+//! geode-sync observe-all --registry R.json --host H --store S --key-file K
+//! geode-sync revoke --registry R.json --profile P --host H --store S \
+//!     --key-file K --receipts receipts.jsonl
 //! ```
+//!
+//! Import also upserts the consumer profile entry (canonical name plus
+//! aliases, e.g. `command-code-goat` and the live `commandcode-goat`) into
+//! `~/.config/geode/profiles.toml`, so a converged host can lease by profile
+//! name immediately; revoke deletes the store record and those entries and
+//! appends a `present:false` receipt. Desired-state revocation is removing
+//! the profile from the registry — a local revoke of a still-desired profile
+//! will be re-sealed by the next reconcile, by design.
 //!
 //! Envelope files are `<profile>:g<generation>.json` under
 //! `envelopes/<target-host>/`. Import re-encrypts under the target store
@@ -144,7 +155,18 @@ fn open_backend(args: &Args) -> Result<FileBackend> {
 fn keygen(args: &Args) -> Result<()> {
     let out = args.path("--out", "~/.geode/replica.key");
     if out.exists() {
-        bail!("{} already exists; refusing to overwrite a recipient key", out.display());
+        // Idempotent enrollment: never overwrite, just re-print the public
+        // half so registry publication can be re-run safely.
+        let key = RecipientKey::from_bytes(parse_hex32(&std::fs::read_to_string(&out)?)?);
+        println!(
+            "{}",
+            serde_json::json!({
+                "recipient_public": key.public_hex(),
+                "fingerprint": key.fingerprint(),
+                "existing": true,
+            })
+        );
+        return Ok(());
     }
     let mut secret = [0u8; 32];
     OsRng.fill_bytes(&mut secret);
@@ -167,6 +189,133 @@ fn keygen(args: &Args) -> Result<()> {
         })
     );
     Ok(())
+}
+
+/// Consumer profile file (`profiles.toml`): one `[profiles.<name>]` section
+/// per leasable name. Sync owns only the sections it upserts; every other
+/// byte of the file is preserved.
+fn profiles_path(args: &Args) -> PathBuf {
+    args.path("--profiles", "~/.config/geode/profiles.toml")
+}
+
+fn check_toml_atom(value: &str, what: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':'))
+    {
+        bail!("{what} {value:?} is not safe to write into profiles.toml");
+    }
+    Ok(())
+}
+
+fn profile_section(name: &str, reference: &str, purpose: &str, env: &str) -> Result<String> {
+    check_toml_atom(name, "profile name")?;
+    check_toml_atom(reference, "reference")?;
+    check_toml_atom(purpose, "purpose")?;
+    check_toml_atom(env, "env")?;
+    Ok(format!(
+        "[profiles.{name}]\nreference = \"{reference}\"\npurpose = \"{purpose}\"\nenv = \"{env}\"\n"
+    ))
+}
+
+/// Split profiles.toml into (preamble, [(section_name, text)]) preserving
+/// order and content. A section runs from its `[profiles.x]` header to the
+/// next table header of any kind.
+fn split_profiles(text: &str) -> (String, Vec<(String, String)>) {
+    let mut preamble = String::new();
+    let mut sections: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let header = trimmed
+            .strip_prefix("[profiles.")
+            .and_then(|rest| rest.strip_suffix(']'));
+        match header {
+            Some(name) => sections.push((name.to_string(), format!("{line}\n"))),
+            None => {
+                if trimmed.starts_with('[') && !sections.is_empty() {
+                    // A non-profile table after profiles: keep it attached to
+                    // the last section so nothing is dropped on rewrite.
+                    sections.last_mut().expect("checked").1.push_str(line);
+                    sections.last_mut().expect("checked").1.push('\n');
+                } else if let Some((_, body)) = sections.last_mut() {
+                    body.push_str(line);
+                    body.push('\n');
+                } else {
+                    preamble.push_str(line);
+                    preamble.push('\n');
+                }
+            }
+        }
+    }
+    (preamble, sections)
+}
+
+fn write_profiles(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn upsert_profile_entries(
+    path: &Path,
+    names: &[String],
+    reference: &str,
+    purpose: &str,
+    env: &str,
+) -> Result<()> {
+    let text = if path.exists() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    let (preamble, mut sections) = split_profiles(&text);
+    for name in names {
+        let section = profile_section(name, reference, purpose, env)?;
+        match sections.iter_mut().find(|(existing, _)| existing == name) {
+            Some((_, body)) => *body = section,
+            None => sections.push((name.clone(), section)),
+        }
+    }
+    let mut out = preamble;
+    for (_, body) in &sections {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(body);
+    }
+    if out != text {
+        write_profiles(path, &out)?;
+    }
+    Ok(())
+}
+
+fn remove_profile_entries(path: &Path, names: &[String]) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let text = std::fs::read_to_string(path)?;
+    let (preamble, sections) = split_profiles(&text);
+    let kept: Vec<_> = sections
+        .into_iter()
+        .filter(|(name, _)| !names.iter().any(|n| n == name))
+        .collect();
+    let mut out = preamble;
+    for (_, body) in &kept {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(body);
+    }
+    if out == text {
+        return Ok(false);
+    }
+    write_profiles(path, &out)?;
+    Ok(true)
 }
 
 fn plan_cmd(args: &Args) -> Result<()> {
@@ -310,14 +459,29 @@ fn import_dir(args: &Args) -> Result<()> {
             skipped.push(serde_json::json!({"profile": profile, "reason": "recipient-revoked"}));
             continue;
         }
-        let already = receipts.iter().any(|receipt| {
-            receipt.profile == profile
-                && receipt.host == host
-                && receipt.present
-                && receipt.generation >= generation
+        // Latest receipt wins, so a revoke (present:false) re-opens import
+        // instead of an older present:true receipt masking it forever.
+        let latest = receipts
+            .iter()
+            .filter(|receipt| receipt.profile == profile && receipt.host == host)
+            .max_by_key(|receipt| receipt.at);
+        let already = latest.is_some_and(|receipt| {
+            receipt.present && receipt.generation >= generation
         });
+        let spec = &registry.profiles[&profile];
+        let mut names = vec![profile.clone()];
+        names.extend(spec.aliases.iter().cloned());
         if already {
-            continue; // idempotent: converged generations are not re-imported
+            // Idempotent for the store, but still heal the consumer profile
+            // entry: store-present + profile-absent is not converged.
+            upsert_profile_entries(
+                &profiles_path(args),
+                &names,
+                &spec.reference,
+                &spec.purpose,
+                &spec.env,
+            )?;
+            continue;
         }
         let entries = envelope.open(&recipient, &BTreeSet::new(), now())?;
         let mut wrote = false;
@@ -341,6 +505,13 @@ fn import_dir(args: &Args) -> Result<()> {
         if !wrote {
             continue;
         }
+        upsert_profile_entries(
+            &profiles_path(args),
+            &names,
+            &spec.reference,
+            &spec.purpose,
+            &spec.env,
+        )?;
         let receipt = PresenceReceipt {
             profile: profile.clone(),
             host: host.clone(),
@@ -354,6 +525,81 @@ fn import_dir(args: &Args) -> Result<()> {
         }));
     }
     println!("{}", serde_json::json!({ "imported": imported, "skipped": skipped }));
+    Ok(())
+}
+
+fn observe_all(args: &Args) -> Result<()> {
+    let registry_path = args.path("--registry", "~/.config/geode/registry.json");
+    let mut registry = load_registry(&registry_path)?;
+    let host = args.require("--host")?;
+    let backend = open_backend(args)?;
+    let sourced: Vec<String> = registry
+        .profiles
+        .iter()
+        .filter(|(_, spec)| spec.source_host == host)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut observed = Vec::new();
+    let mut missing = Vec::new();
+    let mut changed_any = false;
+    for profile in sourced {
+        let reference = GeodeRef::parse(&registry.profiles[&profile].reference)?;
+        match backend.read(&reference)? {
+            Some(record) => {
+                let changed = registry.observe_rotation(&profile, record.meta.rotated_at)?;
+                changed_any |= changed;
+                observed.push(serde_json::json!({
+                    "profile": profile,
+                    "generation": registry.profiles[&profile].generation,
+                    "changed": changed,
+                }));
+            }
+            // Source-missing is a plan-level block, not a reconcile failure:
+            // import of other profiles must still run.
+            None => missing.push(profile),
+        }
+    }
+    if changed_any {
+        save_registry(&registry_path, &registry)?;
+    }
+    println!(
+        "{}",
+        serde_json::json!({ "host": host, "observed": observed, "missing": missing })
+    );
+    Ok(())
+}
+
+fn revoke(args: &Args) -> Result<()> {
+    let registry = load_registry(&args.path("--registry", "~/.config/geode/registry.json"))?;
+    let profile = args.require("--profile")?;
+    let canonical = registry
+        .canonical_name(&profile)
+        .with_context(|| format!("unknown profile {profile}"))?;
+    let host = args.require("--host")?;
+    let spec = &registry.profiles[&canonical];
+    let backend = open_backend(args)?;
+    let deleted = backend.delete(&GeodeRef::parse(&spec.reference)?)?;
+    let mut names = vec![canonical.clone()];
+    names.extend(spec.aliases.iter().cloned());
+    let profiles_removed = remove_profile_entries(&profiles_path(args), &names)?;
+    let receipts_path = args.path("--receipts", "~/.local/state/geode-sync/receipts.jsonl");
+    append_receipt(
+        &receipts_path,
+        &PresenceReceipt {
+            profile: canonical.clone(),
+            host: host.clone(),
+            generation: spec.generation,
+            present: false,
+            at: now(),
+        },
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "profile": canonical, "host": host, "deleted": deleted,
+            "profiles_removed": profiles_removed, "present": false,
+        })
+    );
     Ok(())
 }
 
@@ -382,13 +628,15 @@ fn verify(args: &Args) -> Result<()> {
 fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = argv.first() else {
-        bail!("usage: geode-sync <keygen|plan|observe|seal-planned|import-dir|verify> [flags]");
+        bail!("usage: geode-sync <keygen|plan|observe|observe-all|seal-planned|import-dir|verify|revoke> [flags]");
     };
     let args = Args(argv[1..].to_vec());
     match command.as_str() {
         "keygen" => keygen(&args),
         "plan" => plan_cmd(&args),
         "observe" => observe(&args),
+        "observe-all" => observe_all(&args),
+        "revoke" => revoke(&args),
         "seal-planned" => seal_planned(&args),
         "import-dir" => import_dir(&args),
         "verify" => verify(&args),
